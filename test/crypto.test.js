@@ -238,3 +238,68 @@ test('the key can come from a file, as Docker and Kubernetes secrets provide it'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+/* ------------------------------------------- edges Stryker found untested */
+
+test('each part of the binding is checked on its own', () => {
+  // Every condition in the binding's validation, one at a time.
+  assert.throws(() => encrypt('x', { ...ROW, requiresPassphrase: 'yes' }), /flags/);
+  assert.throws(() => encrypt('x', { ...ROW, expiresAt: 1_800_000_000 }), /expiry/);
+  // The expiry must be the stored text exactly: nothing before it, nothing after.
+  assert.throws(() => encrypt('x', { ...ROW, expiresAt: `x${ROW.expiresAt}` }), /expiry/);
+  assert.throws(() => encrypt('x', { ...ROW, expiresAt: `${ROW.expiresAt}x` }), /expiry/);
+});
+
+test('a version 1 payload still needs a token to be read against', () => {
+  const legacy = v1Payload('written by v1', TOKEN);
+
+  assert.throws(() => decrypt(legacy, undefined), /bound to a token/);
+  assert.throws(() => decrypt(legacy, { ...ROW, token: '' }), /bound to a token/);
+  assert.throws(() => decrypt(legacy, { ...ROW, token: 42 }), /bound to a token/);
+});
+
+test('a payload with the v2 prefix but too many parts is malformed', () => {
+  assert.throws(() => decrypt(`${encrypt('x', ROW)}:00`, ROW), /Malformed payload/);
+});
+
+test('a malformed passphrase layer is reported as such, not as a wrong passphrase', async () => {
+  const { openPassphraseLayer } = await import('../src/crypto.js');
+  await assert.rejects(openPassphraseLayer('aa:bb:cc', 'any passphrase'), /Malformed passphrase payload/);
+});
+
+test('a bad binding is refused before any scrypt work starts', async () => {
+  const { encryptWithPassphrase, scryptLoad } = await import('../src/crypto.js');
+
+  const pending = encryptWithPassphrase('x', 'a passphrase', { ...ROW, token: '' });
+  // Checked synchronously: a derivation would already count as running here.
+  assert.deepEqual(scryptLoad(), { running: 0, waiting: 0 });
+  await assert.rejects(pending, /bound to a token/);
+});
+
+test('scrypt is capped one below the thread pool by default', async (t) => {
+  if (process.env.UV_THREADPOOL_SIZE || process.env.SCRYPT_CONCURRENCY) {
+    t.skip('the environment sets the pool or the cap');
+    return;
+  }
+  const { SCRYPT_CONCURRENCY } = await import('../src/crypto.js');
+  assert.equal(SCRYPT_CONCURRENCY, 3);
+});
+
+test('a missing or malformed SECRET_KEY stops checkKeys() with a fixable message', async () => {
+  try {
+    delete process.env.SECRET_KEY;
+    const none = await import('../src/crypto.js?checkkeys=none');
+    assert.throws(() => none.checkKeys(), /SECRET_KEY is not set/);
+
+    // The length is reported when it is wrong; when it is right, the characters are.
+    process.env.SECRET_KEY = KEY.slice(0, 63);
+    const short = await import('../src/crypto.js?checkkeys=short');
+    assert.throws(() => short.checkKeys(), /\(got 63\)/);
+
+    process.env.SECRET_KEY = `${KEY.slice(0, 63)}g`;
+    const notHex = await import('../src/crypto.js?checkkeys=nothex');
+    assert.throws(() => notHex.checkKeys(), /some of them not hex/);
+  } finally {
+    process.env.SECRET_KEY = KEY;
+  }
+});
