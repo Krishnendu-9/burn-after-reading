@@ -325,6 +325,7 @@ const tabStorage = (() => {
 if (revealForm instanceof HTMLFormElement) {
   const baseAction = revealForm.getAttribute('action') ?? '';
   const keyFound = document.querySelector('[data-key-found]');
+  const cannotDecrypt = document.querySelector('[data-cannot-decrypt]');
   /** @type {HTMLButtonElement | null} */
   const button = revealForm.querySelector('[data-reveal-submit]');
   const label = revealForm.querySelector('[data-reveal-label]');
@@ -334,6 +335,8 @@ if (revealForm instanceof HTMLFormElement) {
   // The link's key, once applyKey has found it; null for a link without one.
   /** @type {string | null} */
   let linkKeyText = null;
+  // True when the link has a key this browser can't use; see applyKey.
+  let cannotUseKey = false;
 
   // An end-to-end link keeps its key in the #fragment. It leaves this page's
   // URL as the page loads and waits in sessionStorage for the page that ends
@@ -349,6 +352,12 @@ if (revealForm instanceof HTMLFormElement) {
     // Reassurance that the link arrived whole. Checked in the browser only;
     // nothing about it is sent anywhere.
     keyFound?.toggleAttribute('hidden', !key);
+    // A key this browser can't use: no WebCrypto here (a plain-HTTP address).
+    // Revealing would burn the secret unread, and would send a passphrase as
+    // typed, since the stand-in can't be derived either. So it can't be sent.
+    cannotUseKey = Boolean(key) && !e2e.isSupported();
+    cannotDecrypt?.toggleAttribute('hidden', !cannotUseKey);
+    if (button) button.disabled = cannotUseKey;
   };
 
   /** Undoes what submitting did, for a page that comes back without a reload. */
@@ -363,10 +372,11 @@ if (revealForm instanceof HTMLFormElement) {
   window.addEventListener('hashchange', applyKey);
   window.addEventListener('pageshow', (event) => {
     if (!event.persisted) return;
-    applyKey();
     // A back/forward cache restore brings the page back as it was left:
-    // mid-submit, with the button disabled.
+    // mid-submit, with the button disabled. Reset first, so applyKey has the
+    // last word on whether the button can be used.
     resetForm();
+    applyKey();
   });
 
   /** @type {HTMLButtonElement | null} */
@@ -376,6 +386,12 @@ if (revealForm instanceof HTMLFormElement) {
   passphraseField?.addEventListener('input', () => passphraseField.setCustomValidity(''));
 
   revealForm.addEventListener('submit', async (event) => {
+    // The disabled button stops a click, but not Enter in some browsers or a
+    // scripted submit, so the submission itself is refused too.
+    if (cannotUseKey) {
+      event.preventDefault();
+      return;
+    }
     if (button) button.disabled = true;
     if (label) label.textContent = 'Decrypting…';
     // Masked again before the page goes, so the passphrase isn't left on

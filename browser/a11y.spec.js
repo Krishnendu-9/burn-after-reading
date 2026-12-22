@@ -10,9 +10,18 @@ const WCAG = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
 
 /** Fails with a readable list of every violation on the current page. */
 async function expectAccessible(page, label) {
-  // Entrance animations fade content in; let them finish so contrast is
-  // measured on the final colours.
-  await page.waitForTimeout(800);
+  // Entrance animations fade content in, so contrast is measured once every
+  // animation that ends has ended. A fixed pause was not enough on a busy
+  // machine: axe caught a card mid-fade. The endless ones (the flame's glow)
+  // are decorative and hold no text.
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((animation) => animation.effect?.getComputedTiming().iterations !== Infinity)
+        .map((animation) => animation.finished)
+    )
+  );
   const { violations } = await new AxeBuilder({ page }).withTags(WCAG).analyze();
   const summary = violations.map(
     (v) => `${v.id} (${v.impact}): ${v.help}\n    ${v.nodes.map((n) => n.target.join(' ')).join('\n    ')}`
@@ -40,6 +49,18 @@ for (const colorScheme of ['light', 'dark']) {
 
       await createSecret(page, { passphrase: 'a11y passphrase' });
       await expectAccessible(page, 'result panel');
+    });
+
+    test('the warning for a link this browser cannot decrypt', async ({ page, browser }) => {
+      const link = await createSecret(page);
+      const context = await browser.newContext({ colorScheme });
+      await context.addInitScript(() => {
+        Object.defineProperty(globalThis.crypto, 'subtle', { get: () => undefined, configurable: true });
+      });
+      const reader = await context.newPage();
+      await reader.goto(link);
+      await expect(reader.locator('[data-cannot-decrypt]')).toBeVisible();
+      await expectAccessible(reader, 'confirmation page, key unusable here');
     });
 
     test('the public-demo banner', async ({ page }) => {

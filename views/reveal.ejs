@@ -80,6 +80,24 @@
             Decryption key found in this link
           </p>
 
+          <!-- Shown by main.js, with the reveal button disabled, when the link has
+               a #key but this browser offers no WebCrypto (a plain-HTTP address).
+               Revealing could only destroy the secret unread, and would send a
+               passphrase as typed rather than as the stand-in. -->
+          <p
+            data-cannot-decrypt
+            hidden
+            role="alert"
+            class="mb-5 flex items-start gap-2 rounded-xl border border-amber-300/60 bg-amber-50 px-3.5 py-2.5 text-sm leading-relaxed text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200"
+          >
+            <%- include('partials/icon', { icon: 'alert', cls: 'mt-0.5 h-4 w-4' }) %>
+            <span>
+              This browser can’t decrypt the secret at this address, because the page
+              wasn’t loaded over HTTPS. Revealing it here would destroy it unread, so
+              the button is turned off. Open the link at its https:// address instead.
+            </span>
+          </p>
+
           <% if (locals.error) { %>
           <p
             role="alert"

@@ -148,6 +148,46 @@ test('a link that lost its #key says so instead of showing ciphertext', async ({
   expect(readerProblems).toEqual([]);
 });
 
+test('a browser that cannot use the link’s key is not allowed to reveal, so the secret survives', async ({ page, browser }) => {
+  // No WebCrypto is what a plain-HTTP address gives. Revealing there would
+  // burn the secret unread, and send a passphrase as typed instead of the
+  // stand-in, which can never be right.
+  const message = `no webcrypto ${Date.now()}`;
+  const link = await createSecret(page, message);
+
+  const stuck = await browser.newPage();
+  const problems = await watch(stuck);
+  await stuck.addInitScript(() => {
+    Object.defineProperty(globalThis.crypto, 'subtle', { get: () => undefined, configurable: true });
+  });
+  const posts = [];
+  stuck.on('request', (request) => {
+    if (request.method() === 'POST') posts.push(request.url());
+  });
+
+  await stuck.goto(link);
+  await expect(stuck.locator('[data-cannot-decrypt]')).toBeVisible();
+  await expect(stuck.locator('[data-reveal-submit]')).toBeDisabled();
+  // Enter in the passphrase field, and a scripted submit, are refused too.
+  await stuck.getByText('I was given a passphrase').click();
+  await stuck.locator('#passphrase').fill('typed passphrase');
+  await stuck.locator('#passphrase').press('Enter');
+  await stuck.locator('form[data-reveal-form]').evaluate((form) => form.requestSubmit());
+  await stuck.waitForTimeout(500);
+  expect(posts).toEqual([]);
+  await expect(stuck.locator('[data-cannot-decrypt]')).toBeVisible();
+
+  // A browser that can decrypt still finds the secret there.
+  const reader = await browser.newPage();
+  await reader.goto(link);
+  await expect(reader.locator('[data-cannot-decrypt]')).toBeHidden();
+  await submitReveal(reader);
+  await reader.locator('[data-reveal]').click();
+  await expect(reader.locator('#secret-body')).toHaveText(message);
+
+  expect(problems).toEqual([]);
+});
+
 test('Trusted Types are enforced: the page cannot write HTML from a string', async ({ page }) => {
   await page.goto('/');
   const supported = await page.evaluate(() => 'trustedTypes' in window);
