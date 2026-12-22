@@ -54,7 +54,14 @@ export const metrics = {
   destroyed: counter('bar_secrets_destroyed_total', 'Secrets deleted unread, by reason.'),
   unreadable: counter('bar_secrets_unreadable_total', 'Reveals the server could not decrypt.'),
   expired: counter('bar_secrets_expired_total', 'Expired secrets removed by the sweep.'),
-  storageFull: counter('bar_storage_full_total', 'Creates refused because storage was full.'),
+  storageFull: counter(
+    'bar_storage_full_total',
+    'Creates refused because storage, or its share for long-lived secrets, was full.'
+  ),
+  busy: counter(
+    'bar_busy_total',
+    'Requests turned away because too many passphrase derivations were waiting.'
+  ),
   rateLimited: counter('bar_rate_limited_total', 'Requests refused by a rate limiter.')
 };
 
@@ -92,9 +99,4 @@ export function renderMetrics() {
   }
 
   return `${lines.join('\n')}\n`;
-}
-
-/** For tests: forget every count. */
-export function resetMetrics() {
-  for (const { values } of families.values()) values.clear();
 }

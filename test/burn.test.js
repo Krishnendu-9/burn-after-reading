@@ -347,6 +347,26 @@ test('an oversized body is rejected without a server error', async () => {
   assert.ok(response.status >= 400 && response.status < 500, `got ${response.status}`);
 });
 
+test('the body limits fit the largest valid request and nothing much bigger', async () => {
+  // 10,000 characters, every one sent as a \uXXXX escape: the longest valid
+  // JSON message, at 60 KB.
+  const escaped = `{"message":"${'\\u20ac'.repeat(10_000)}"}`;
+  const fits = await fetch(app.url('/api/secrets'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: escaped
+  });
+  assert.equal(fits.status, 201);
+
+  // Twice the size is refused unread, as a client error.
+  const tooBig = await fetch(app.url('/api/secrets'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: `{"message":"${'x'.repeat(130_000)}"}`
+  });
+  assert.equal(tooBig.status, 413);
+});
+
 /* ----------------------------------------------------- passphrase protection */
 
 test('a passphrase-protected secret opens with the right passphrase', async () => {
@@ -541,7 +561,7 @@ test('the largest message the form allows still fits as ciphertext', async () =>
 test('refuses to create once storage is full, then recovers when space frees up', async () => {
   const fill = app.db.db.prepare(
     `INSERT INTO secrets (token, payload, expires_at)
-     VALUES (?, 'iv:tag:cipher', datetime('now', '+24 hours'))`
+     VALUES (?, 'iv:tag:cipher', datetime('now', '+30 minutes'))`
   );
   const tokens = [];
 
@@ -567,6 +587,66 @@ test('refuses to create once storage is full, then recovers when space frees up'
   }
 });
 
+test('a flood of week-long secrets cannot lock out shorter ones', async () => {
+  // A quarter of the 40-row ceiling is the most that rows alive a day from now
+  // may hold. Many addresses can fill that, but not the rest.
+  app.db.db.prepare('DELETE FROM secrets').run();
+  const fill = app.db.db.prepare(
+    `INSERT INTO secrets (token, payload, expires_at)
+     VALUES (?, 'iv:tag:cipher', datetime('now', '+6 days'))`
+  );
+  for (let i = 0; i < 10; i += 1) fill.run(`flood-${i}`);
+
+  const week = await fetch(app.url('/api/secrets'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ message: 'a week, please', ttlHours: 168 })
+  });
+  assert.equal(week.status, 503);
+  assert.equal(week.headers.get('retry-after'), '60');
+  assert.match((await week.json()).error, /shorter expiry/);
+  const { renderMetrics } = await import('../src/metrics.js');
+  assert.match(renderMetrics(), /^bar_storage_full_total\{reason="long-lived-full"\} \d+$/m);
+
+  const day = await createSecret(app, 'a day is fine', { ttlHours: 24 });
+  assert.equal(day.status, 201);
+  const hour = await createSecret(app, 'an hour is fine', { ttlHours: 1 });
+  assert.equal(hour.status, 201);
+
+  app.db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('a full store answers before any passphrase is derived, with Retry-After', async () => {
+  app.db.db.prepare('DELETE FROM secrets').run();
+  const fill = app.db.db.prepare(
+    `INSERT INTO secrets (token, payload, expires_at)
+     VALUES (?, 'iv:tag:cipher', datetime('now', '+30 minutes'))`
+  );
+  for (let i = 0; i < 40; i += 1) fill.run(`full-${i}`);
+
+  const { scryptLoad } = await import('../src/crypto.js');
+  let derivations = 0;
+  const watch = setInterval(() => {
+    derivations = Math.max(derivations, scryptLoad().running + scryptLoad().waiting);
+  }, 1);
+
+  try {
+    const response = await fetch(app.url('/api/secrets'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'no room', passphrase: 'would cost scrypt' })
+    });
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('retry-after'), '60');
+    assert.match((await response.json()).error, /full/i);
+  } finally {
+    clearInterval(watch);
+  }
+  assert.equal(derivations, 0, 'scrypt never ran');
+
+  app.db.db.prepare('DELETE FROM secrets').run();
+});
+
 test('expired rows are reclaimed rather than blocking new secrets', async () => {
   const fill = app.db.db.prepare(
     `INSERT INTO secrets (token, payload, expires_at)
@@ -589,7 +669,7 @@ test('the health endpoint reports ok', async () => {
   const body = await response.json();
 
   assert.equal(response.status, 200);
-  assert.equal(body.status, 'ok');
+  assert.deepEqual(body, { status: 'ok' }, 'nothing more, not even when the process started');
 });
 
 test('the health endpoint is not rate limited', async () => {
@@ -775,6 +855,11 @@ test('secret pages are marked no-store and carry a CSP', async () => {
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
   assert.match(response.headers.get('permissions-policy'), /camera=\(\)/);
+  assert.match(response.headers.get('permissions-policy'), /browsing-topics=\(\)/);
+  assert.equal(response.headers.get('origin-agent-cluster'), '?1');
+  assert.equal(response.headers.get('x-dns-prefetch-control'), 'off');
+  assert.equal(response.headers.get('x-permitted-cross-domain-policies'), 'none');
+  assert.equal(response.headers.get('x-powered-by'), null);
   // Not no-referrer, which would make the site's own POSTs send Origin: null.
   assert.equal(response.headers.get('referrer-policy'), 'same-origin');
 });
@@ -817,6 +902,35 @@ test('other spellings of a link are redirected to the one the reveal uses', asyn
   // The canonical address itself is served as before, and nothing was burned.
   assert.equal((await fetch(app.url(`/s/${body.token}`), { redirect: 'manual' })).status, 200);
   assert.equal(app.db.countLive(body.token), 1);
+});
+
+test('a link with something after its token goes to the secret, not to "destroyed"', async () => {
+  // The fallback used to answer these with the self-destructed page while the
+  // secret was untouched, so the reader asked for a new link for nothing.
+  const { body } = await createSecret(app, 'trailing-text');
+
+  for (const suffix of ['/extra', '/reveal', '/a/b/c', '/%20']) {
+    const response = await fetch(app.url(`/s/${body.token}${suffix}`), { redirect: 'manual' });
+    assert.equal(response.status, 301, suffix);
+    assert.equal(response.headers.get('location'), `/s/${body.token}`, suffix);
+  }
+
+  // A POST there reveals nothing and isn't marked as the end of a reveal, so
+  // the page keeps the link's key.
+  const posted = await fetch(app.url(`/s/${body.token}/extra`), {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'same-origin' }
+  });
+  const html = await posted.text();
+  assert.equal(posted.status, 404);
+  assert.doesNotMatch(html, /data-reveal-ended/);
+  assert.match(html, new RegExp(`href="/s/${body.token}"`));
+
+  assert.equal(app.db.countLive(body.token), 1, 'nothing was burned');
+
+  // With no valid token in front, it is just another dead address.
+  const bogus = await fetch(app.url('/s/not-a-token/extra'), { redirect: 'manual' });
+  assert.equal(bogus.status, 404);
 });
 
 test('something that is not a token gets the destroyed page without a lookup', async () => {
@@ -980,7 +1094,7 @@ test('requests arriving together cannot overshoot the storage ceiling', async ()
   app.db.db.prepare('DELETE FROM secrets').run();
   const fill = app.db.db.prepare(
     `INSERT INTO secrets (token, payload, expires_at)
-     VALUES (?, 'iv:tag:cipher', datetime('now', '+24 hours'))`
+     VALUES (?, 'iv:tag:cipher', datetime('now', '+30 minutes'))`
   );
   for (let i = 0; i < 37; i += 1) fill.run(`ceiling-${i}`);
 

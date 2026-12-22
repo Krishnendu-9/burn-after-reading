@@ -298,14 +298,120 @@ test('createSecret refuses past maxRows, after reclaiming expired rows', () => {
   const row = (token) => ({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1) });
 
   // Full of dead rows: they are purged, and the insert goes through.
-  assert.equal(db.createSecret(row('new-1'), { maxRows: 2 }), true);
+  assert.equal(db.createSecret(row('new-1'), { maxRows: 2 }), 'stored');
   assert.equal(db.countAll(), 1);
 
-  assert.equal(db.createSecret(row('new-2'), { maxRows: 2 }), true);
-  assert.equal(db.createSecret(row('new-3'), { maxRows: 2 }), false, 'full of live rows');
+  assert.equal(db.createSecret(row('new-2'), { maxRows: 2 }), 'stored');
+  assert.equal(db.createSecret(row('new-3'), { maxRows: 2 }), 'full', 'full of live rows');
   assert.equal(db.countLive('new-3'), 0);
 
   db.db.prepare('DELETE FROM secrets').run();
+});
+
+/* ------------------------------------------- shares for long-lived secrets */
+
+/** Inserts `count` rows that expire `hours` from now, bypassing every check. */
+function fillExpiringIn(hours, count, prefix) {
+  const insert = db.db.prepare(
+    `INSERT INTO secrets (token, payload, expires_at) VALUES (?, 'iv:tag:cipher', ?)`
+  );
+  for (let i = 0; i < count; i += 1) insert.run(`${prefix}-${i}`, db.expiryAfterHours(hours));
+}
+
+const rowExpiringIn = (token, hours) => ({
+  token,
+  payload: 'iv:tag:cipher',
+  expiresAt: db.expiryAfterHours(hours)
+});
+
+test('rows alive a day from now may hold only a quarter of the ceiling', () => {
+  db.db.prepare('DELETE FROM secrets').run();
+  const limits = { maxRows: 100 };
+
+  fillExpiringIn(48, 25, 'week');
+  assert.equal(db.createSecret(rowExpiringIn('one-more-week', 168), limits), 'long-lived-full');
+  assert.equal(db.countLive('one-more-week'), 0, 'nothing was written');
+
+  // Shorter secrets still fit, and so does a week-long one once there is room.
+  assert.equal(db.createSecret(rowExpiringIn('a-day', 24), limits), 'stored');
+  assert.equal(db.createSecret(rowExpiringIn('an-hour', 1), limits), 'stored');
+  db.db.prepare(`DELETE FROM secrets WHERE token = 'week-0'`).run();
+  assert.equal(db.createSecret(rowExpiringIn('week-again', 168), limits), 'stored');
+
+  db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('rows alive an hour from now may hold three quarters, leaving the rest to the shortest expiry', () => {
+  db.db.prepare('DELETE FROM secrets').run();
+  const limits = { maxRows: 100 };
+
+  fillExpiringIn(12, 75, 'day');
+  assert.equal(db.createSecret(rowExpiringIn('another-day', 24), limits), 'long-lived-full');
+  assert.equal(db.createSecret(rowExpiringIn('another-week', 168), limits), 'long-lived-full');
+
+  // The last quarter takes one-hour secrets, up to the ceiling itself.
+  for (let i = 0; i < 25; i += 1) {
+    assert.equal(db.createSecret(rowExpiringIn(`hour-${i}`, 1), limits), 'stored');
+  }
+  assert.equal(db.createSecret(rowExpiringIn('one-too-many', 1), limits), 'full');
+
+  db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('a row counts toward a share only while it outlives that share’s horizon', () => {
+  db.db.prepare('DELETE FROM secrets').run();
+  const limits = { maxRows: 100 };
+
+  // Written as week-long secrets six and a half days ago: under a day left,
+  // so they no longer hold the week share, only the hour one.
+  fillExpiringIn(12, 25, 'old-week');
+  assert.equal(db.createSecret(rowExpiringIn('new-week', 168), limits), 'stored');
+
+  db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('without a ceiling, no share applies', () => {
+  db.db.prepare('DELETE FROM secrets').run();
+  fillExpiringIn(48, 30, 'unbounded');
+  assert.equal(db.createSecret(rowExpiringIn('unbounded-new', 168)), 'stored');
+  db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('storageRefusal predicts the insert’s verdict, and ignores rows that have expired', () => {
+  db.db.prepare('DELETE FROM secrets').run();
+  const limits = { maxRows: 4 };
+
+  fillExpiringIn(-1, 4, 'dead');
+  // Four rows on disk, but all dead: the insert would reclaim them.
+  assert.equal(db.storageRefusal(db.expiryAfterHours(1), limits), null);
+
+  fillExpiringIn(48, 1, 'long');
+  assert.equal(db.storageRefusal(db.expiryAfterHours(168), limits), 'long-lived-full');
+  assert.equal(db.storageRefusal(db.expiryAfterHours(24), limits), null);
+
+  fillExpiringIn(1, 3, 'short');
+  assert.equal(db.storageRefusal(db.expiryAfterHours(1), limits), 'full');
+
+  db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('a reveal that never tested its passphrase keeps the row and counts nothing', async () => {
+  const token = crypto.randomUUID();
+  db.createSecret({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1), requiresPassphrase: true });
+
+  const cause = new Error('queue full');
+  const thrown = new db.NotAttemptedError(cause);
+  assert.equal(thrown.cause, cause, 'the reason it gave up is kept');
+
+  const result = await db.burnSecret(token, () => {
+    throw thrown;
+  });
+
+  assert.deepEqual(result, { status: 'busy' });
+  assert.equal(db.countLive(token), 1);
+  const { attempts } = db.db.prepare('SELECT attempts FROM secrets WHERE token = ?').get(token);
+  assert.equal(attempts, 0);
+  db.db.prepare('DELETE FROM secrets WHERE token = ?').run(token);
 });
 
 test('a secret stored without flags is neither protected nor end-to-end', () => {

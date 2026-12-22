@@ -53,7 +53,18 @@ export function securityHeaders(req, res, next) {
   res.set('X-Frame-Options', 'DENY');
   res.set('Cross-Origin-Opener-Policy', 'same-origin');
   res.set('Cross-Origin-Resource-Policy', 'same-origin');
-  res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), interest-cohort=()');
+  // Its own process where the browser can: a compromised page elsewhere in
+  // the same site can't share memory with this one.
+  res.set('Origin-Agent-Cluster', '?1');
+  // No speculative DNS lookups for anything a page mentions.
+  res.set('X-DNS-Prefetch-Control', 'off');
+  res.set('X-Permitted-Cross-Domain-Policies', 'none');
+  // The pages use none of these. Clipboard writes need no permission.
+  res.set(
+    'Permissions-Policy',
+    'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), ' +
+      'bluetooth=(), display-capture=(), browsing-topics=()'
+  );
 
   // Only meaningful over TLS, and setting it in local development would pin
   // localhost to HTTPS in the developer's browser.

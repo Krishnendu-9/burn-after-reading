@@ -1,5 +1,7 @@
 import './src/load-env.js';
 
+import http from 'node:http';
+
 import { createApp } from './src/app.js';
 import { purgeExpired, checkpointWal, closeDatabase } from './src/db.js';
 import { purgeRateLimits } from './src/rate-limit-store.js';
@@ -11,6 +13,8 @@ const PORT = envNumber('PORT', 3000);
 const BASE_URL = envString('BASE_URL', `http://localhost:${PORT}`).replace(/\/+$/, '');
 const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const SHUTDOWN_GRACE_MS = 10_000;
+const HEADERS_TIMEOUT_MS = 10_000;
+const REQUEST_TIMEOUT_MS = 30_000;
 
 /**
  * Proxy hops to trust for `req.ip` and `req.secure`. Off unless a proxy really
@@ -76,7 +80,23 @@ sweepExpired();
 const sweepTimer = setInterval(sweepExpired, SWEEP_INTERVAL_MS);
 sweepTimer.unref();
 
-const server = app.listen(PORT, () => {
+/**
+ * Slow clients. Node's defaults let one request take five minutes, so a few
+ * hundred connections that trickle bytes (slowloris) can hold the server's
+ * sockets for free. Every legitimate request here is a few kilobytes: headers
+ * get 10 seconds, the whole request 30. Node enforces both on a timer, every
+ * 30 seconds unless told otherwise, so it checks every 2 instead.
+ */
+const server = http.createServer(
+  {
+    headersTimeout: HEADERS_TIMEOUT_MS,
+    requestTimeout: REQUEST_TIMEOUT_MS,
+    connectionsCheckingInterval: 2_000
+  },
+  app
+);
+
+server.listen(PORT, () => {
   logEvent(
     'info',
     'listening',

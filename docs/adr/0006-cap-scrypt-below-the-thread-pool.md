@@ -33,6 +33,13 @@ Further calls wait in arrival order, in JavaScript rather than in libuv's
 queue. `SCRYPT_CONCURRENCY` overrides the cap. `/metrics` exposes the number
 running and waiting.
 
+Amended 2026-12-22: the queue is bounded. At most `SCRYPT_QUEUE_LIMIT` calls
+(64 by default, about two seconds of work at the default cap) may wait; one
+more is refused at once, and the request answers `503` with `Retry-After`. A
+reveal refused this way costs no passphrase attempt, since nothing was tested.
+A request whose client disconnects while it waits leaves the queue without
+running.
+
 ## Consequences
 
 - One thread is always free for I/O. Under a burst, asset p50 stayed close to
@@ -42,6 +49,10 @@ running and waiting.
 - A finishing call hands its slot straight to the next waiter, so a call
   arriving in between can't push the count over the cap. There's a test for
   this.
+- Unbounded, the queue made every passphrase request wait longer for as long
+  as a burst spread over many addresses lasted, and kept deriving keys for
+  clients that had given up. Bounded, the wait has a ceiling and the excess
+  is told to come back, without losing anything (`test/busy.test.js`).
 
 ## Alternatives
 

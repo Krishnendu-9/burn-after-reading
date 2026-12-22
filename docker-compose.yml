@@ -47,6 +47,8 @@ services:
       LOG_FORMAT: ${LOG_FORMAT:-json}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
       DEMO_MODE: ${DEMO_MODE:-}
+      SCRYPT_CONCURRENCY: ${SCRYPT_CONCURRENCY:-}
+      SCRYPT_QUEUE_LIMIT: ${SCRYPT_QUEUE_LIMIT:-}
 
       NODE_ENV: production
 

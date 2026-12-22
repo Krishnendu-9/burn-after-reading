@@ -217,6 +217,14 @@ export const SCRYPT_CONCURRENCY = Math.max(
   Math.floor(envNumber('SCRYPT_CONCURRENCY', POOL_SIZE - 1))
 );
 
+/**
+ * Derivations allowed to wait for a thread. Each takes ~100 ms and
+ * SCRYPT_CONCURRENCY run at once, so the default of 64 is about two seconds of
+ * work at the default cap. Beyond it a request is turned away (503, Retry-After)
+ * instead of joining a queue that only grows while a burst lasts.
+ */
+const SCRYPT_QUEUE_LIMIT = Math.max(1, Math.floor(envNumber('SCRYPT_QUEUE_LIMIT', 64)));
+
 const deriveKey = limitConcurrency(
   SCRYPT_CONCURRENCY,
   /**
@@ -229,7 +237,8 @@ const deriveKey = limitConcurrency(
       crypto.scrypt(String(passphrase).normalize('NFKC'), salt, 32, SCRYPT_PARAMS, (error, key) =>
         error ? reject(error) : resolve(key)
       );
-    })
+    }),
+  { maxWaiting: SCRYPT_QUEUE_LIMIT }
 );
 
 /** Derivations running and queued right now, for the metrics endpoint. */
@@ -241,17 +250,22 @@ export const scryptLoad = () => deriveKey.load();
  * ciphertext. The inner layer needs no binding of its own: it cannot be moved
  * without the outer one.
  *
+ * Rejects with QueueFullError when too many derivations are waiting, and with
+ * the signal's reason if it aborts first; in both cases scrypt never ran.
+ *
  * @param {string} plaintext
  * @param {string} passphrase
  * @param {RowBinding} binding
+ * @param {AbortSignal} [signal] aborts the wait for a thread, e.g. when the
+ *   client has gone
  * @returns {Promise<string>} a server payload wrapping "salt:iv:authTag:ciphertext"
  */
-export async function encryptWithPassphrase(plaintext, passphrase, binding) {
+export async function encryptWithPassphrase(plaintext, passphrase, binding, signal) {
   // Validated before the expensive part.
   associatedData(binding);
 
   const salt = crypto.randomBytes(SALT_LENGTH);
-  const key = await deriveKey(passphrase, salt);
+  const key = await deriveKey.withSignal(signal, passphrase, salt);
   const inner = [salt.toString('hex'), ...seal(key, plaintext, null)].join(':');
 
   return encrypt(inner, binding);
@@ -262,15 +276,19 @@ export async function encryptWithPassphrase(plaintext, passphrase, binding) {
  * wrong passphrase, which the caller counts as a failed attempt; kept apart
  * from decrypt() so the two failures can be told apart.
  *
+ * QueueFullError and an aborted signal are not wrong passphrases: nothing was
+ * tested, so callers must not count them as attempts.
+ *
  * @param {string} inner
  * @param {string} passphrase
+ * @param {AbortSignal} [signal]
  */
-export async function openPassphraseLayer(inner, passphrase) {
+export async function openPassphraseLayer(inner, passphrase, signal) {
   const parts = String(inner).split(':');
   if (parts.length !== 4) {
     throw new Error('Malformed passphrase payload');
   }
 
   const [salt, ...fields] = parts.map((part) => Buffer.from(part, 'hex'));
-  return open(await deriveKey(passphrase, salt), fields, null);
+  return open(await deriveKey.withSignal(signal, passphrase, salt), fields, null);
 }

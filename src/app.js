@@ -9,8 +9,11 @@ import {
   countAll,
   expiryAfterHours,
   pingDatabase,
+  storageRefusal,
+  NotAttemptedError,
   UnreadableSecretError
 } from './db.js';
+import { QueueFullError } from './concurrency.js';
 import {
   checkKeys,
   encrypt,
@@ -29,13 +32,13 @@ import { envNumber } from './env.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(__dirname, '..');
 
-export const MAX_SECRET_LENGTH = 10_000;
-export const TTL_CHOICES = [1, 24, 168]; // hours: 1 hour, 1 day, 1 week
+const MAX_SECRET_LENGTH = 10_000;
+const TTL_CHOICES = [1, 24, 168]; // hours: 1 hour, 1 day, 1 week
 const DEFAULT_TTL_HOURS = 24;
 const DEMO_TTL_HOURS = 1;
 
-export const MIN_PASSPHRASE_LENGTH = 4;
-export const MAX_PASSPHRASE_LENGTH = 200;
+const MIN_PASSPHRASE_LENGTH = 4;
+const MAX_PASSPHRASE_LENGTH = 200;
 const MIN_METRICS_TOKEN_LENGTH = 32;
 
 /**
@@ -45,7 +48,7 @@ const MIN_METRICS_TOKEN_LENGTH = 32;
  * tag, then base64's 4/3.
  */
 const E2E_OVERHEAD_BYTES = 12 + 16;
-export const MAX_CIPHERTEXT_LENGTH = Math.ceil(
+const MAX_CIPHERTEXT_LENGTH = Math.ceil(
   ((MAX_SECRET_LENGTH * 3 + E2E_OVERHEAD_BYTES) * 4) / 3
 );
 const MIN_CIPHERTEXT_LENGTH = Math.ceil(((E2E_OVERHEAD_BYTES + 1) * 4) / 3);
@@ -72,6 +75,50 @@ const OPENED_BUT_NOT_SHOWN =
 
 /** SQLite's "YYYY-MM-DD HH:MM:SS" is UTC with no zone; say so. */
 const isoUtc = (sqliteTime) => `${sqliteTime.replace(' ', 'T')}Z`;
+
+/** Seconds a client turned away for load should wait before trying again. */
+const BUSY_RETRY_SECONDS = 2;
+const STORAGE_RETRY_SECONDS = 60;
+
+/**
+ * Bodies are capped at what the largest valid request needs, so nobody can
+ * make the server buffer more. JSON: a 10,000-character message written
+ * entirely as \uXXXX escapes is 60 KB, and the largest ciphertext ~40 KB.
+ * Form posts: the same message percent-encoded is at most 90 KB.
+ */
+const JSON_BODY_LIMIT = '64kb';
+const FORM_BODY_LIMIT = '128kb';
+
+/**
+ * Aborts when the client goes away before its response is sent, so a
+ * request still waiting for a scrypt thread gives up its place in the queue.
+ *
+ * @param {import('express').Response} res
+ */
+function abortWhenClientLeaves(res) {
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) controller.abort();
+  });
+  return controller.signal;
+}
+
+/**
+ * Whether `error` means the passphrase derivation never ran: the queue was
+ * full, or this request's own signal aborted while it waited.
+ *
+ * @param {unknown} error
+ * @param {AbortSignal} signal
+ */
+const derivationNeverRan = (error, signal) =>
+  error instanceof QueueFullError || (signal.aborted && error === signal.reason);
+
+const STORAGE_REFUSALS = {
+  full: 'Storage is full right now. Please try again shortly.',
+  'long-lived-full':
+    'Storage for secrets that last this long is full right now. Choose a shorter ' +
+    'expiry, or try again later.'
+};
 
 /**
  * Whether a request was sent by another site's page, acting on its visitor's
@@ -153,9 +200,10 @@ function refuseCrossSite(req, res) {
  *
  * @param {string} token a valid, lowercase token
  * @param {string} passphrase trimmed; '' when none was sent
+ * @param {AbortSignal} signal aborts the wait for a scrypt thread
  */
-async function openSecret(token, passphrase) {
-  const result = await burnSecret(token, (row) => {
+async function openSecret(token, passphrase, signal) {
+  const result = await burnSecret(token, async (row) => {
     // The server layer on its own first: failing here is never the reader's
     // doing (a key changed without rotation, or the row was altered), so it
     // must not cost a passphrase attempt.
@@ -175,7 +223,15 @@ async function openSecret(token, passphrase) {
     if (!passphrase) throw new Error('passphrase required');
     // Creation refuses anything longer, so it is wrong; no scrypt spent on it.
     if (passphrase.length > MAX_PASSPHRASE_LENGTH) throw new Error('passphrase too long');
-    return openPassphraseLayer(inner, passphrase);
+    try {
+      return await openPassphraseLayer(inner, passphrase, signal);
+    } catch (error) {
+      // Turned away before scrypt ran: nothing was tested, so it costs no
+      // attempt. Only the queue's own refusals qualify; a wrong passphrase
+      // always counts, even if the client has gone by the time it's known.
+      if (derivationNeverRan(error, signal)) throw new NotAttemptedError(error);
+      throw error;
+    }
   });
 
   switch (result.status) {
@@ -188,6 +244,9 @@ async function openSecret(token, passphrase) {
     case 'exhausted':
       metrics.wrongPassphrase();
       metrics.destroyed({ reason: 'attempts' });
+      break;
+    case 'busy':
+      metrics.busy({ route: 'reveal' });
       break;
     case 'unreadable':
       metrics.unreadable();
@@ -260,8 +319,8 @@ export function createApp({
 
   app.use(securityHeaders);
 
-  app.use(express.json({ limit: '256kb' }));
-  app.use(express.urlencoded({ extended: false, limit: '256kb' }));
+  app.use(express.json({ limit: JSON_BODY_LIMIT }));
+  app.use(express.urlencoded({ extended: false, limit: FORM_BODY_LIMIT }));
   app.use(
     '/dist',
     express.static(path.join(ROOT, 'public', 'dist'), {
@@ -291,7 +350,8 @@ export function createApp({
   app.get('/healthz', (req, res) => {
     try {
       pingDatabase();
-      res.json({ status: 'ok', uptime: Math.round(process.uptime()) });
+      // Nothing more: uptime would tell anyone when the process last restarted.
+      res.json({ status: 'ok' });
     } catch {
       res.status(503).json({ status: 'error' });
     }
@@ -368,18 +428,44 @@ export function createApp({
         clientEncrypted
       };
       const { token } = binding;
-      const payload = passphrase
-        ? await encryptWithPassphrase(content, passphrase, binding)
-        : encrypt(content, binding);
+      const limits = { maxRows: MAX_STORED_SECRETS };
 
-      // The ceiling is checked inside the insert's transaction, so requests
-      // arriving together cannot all take the last free slot.
-      if (!createSecret({ ...binding, payload }, { maxRows: MAX_STORED_SECRETS })) {
-        metrics.storageFull();
-        return res.status(503).json({
-          error: 'Storage is full right now. Please try again shortly.'
-        });
+      /** @param {'full' | 'long-lived-full'} reason */
+      const refuseStorage = (reason) => {
+        metrics.storageFull({ reason });
+        return res
+          .status(503)
+          .set('Retry-After', String(STORAGE_RETRY_SECONDS))
+          .json({ error: STORAGE_REFUSALS[reason] });
+      };
+
+      // Before the ~100 ms of scrypt a passphrase costs, so a full store
+      // doesn't keep the thread pool busy turning people away.
+      const early = storageRefusal(binding.expiresAt, limits);
+      if (early) return refuseStorage(early);
+
+      let payload;
+      if (passphrase) {
+        const signal = abortWhenClientLeaves(res);
+        try {
+          payload = await encryptWithPassphrase(content, passphrase, binding, signal);
+        } catch (error) {
+          if (!derivationNeverRan(error, signal)) throw error;
+          if (signal.aborted) return; // Nobody is waiting for an answer.
+          metrics.busy({ route: 'create' });
+          return res
+            .status(503)
+            .set('Retry-After', String(BUSY_RETRY_SECONDS))
+            .json({ error: 'The server is busy. Nothing was stored: try again in a moment.' });
+        }
+      } else {
+        payload = encrypt(content, binding);
       }
+
+      // Checked again inside the insert's transaction, so requests arriving
+      // together cannot all take the last free slot.
+      const stored = createSecret({ ...binding, payload }, limits);
+      if (stored !== 'stored') return refuseStorage(stored);
 
       metrics.created({ end_to_end: String(clientEncrypted), protected: String(Boolean(passphrase)) });
 
@@ -402,7 +488,7 @@ export function createApp({
       return res.status(404).json({ status: 'gone', error: 'This secret does not exist.' });
     }
 
-    const result = await openSecret(token, readPassphrase(req.body));
+    const result = await openSecret(token, readPassphrase(req.body), abortWhenClientLeaves(res));
 
     switch (result.status) {
       case 'ok':
@@ -430,6 +516,14 @@ export function createApp({
           status: 'unreadable',
           error: 'The server can no longer decrypt this secret. It has not been used up.'
         });
+      case 'busy':
+        return res
+          .status(503)
+          .set('Retry-After', String(BUSY_RETRY_SECONDS))
+          .json({
+            status: 'busy',
+            error: 'The server is busy. Nothing was used up: try again in a moment.'
+          });
       default:
         return res.status(404).json({
           status: 'gone',
@@ -467,7 +561,7 @@ export function createApp({
     }
 
     const passphrase = readPassphrase(req.body);
-    const result = await openSecret(token, passphrase);
+    const result = await openSecret(token, passphrase, abortWhenClientLeaves(res));
 
     switch (result.status) {
       case 'ok':
@@ -519,9 +613,43 @@ export function createApp({
             'same link will work. Otherwise, ask the sender for a new link.',
           back: null
         });
+      case 'busy':
+        // `refused`, so main.js keeps the link's key for the retry.
+        return res
+          .status(503)
+          .set('Retry-After', String(BUSY_RETRY_SECONDS))
+          .render('refused', {
+            heading: 'The server is busy',
+            message:
+              'Too many passphrases are being checked right now, so yours was not checked ' +
+              'yet. Nothing was used up: the secret is still there, and no attempt was ' +
+              'counted. Go back and try again in a moment.',
+            back: { href: `/s/${token}`, label: 'Back to the secret' }
+          });
       default:
         return res.status(404).render('destroyed', { reason: null });
     }
+  });
+
+  // A link that picked up something after its token: trailing text pasted
+  // with it, or a mangled share. The fallback below would call it destroyed
+  // while the secret is untouched, so the reader would ask for a new link for
+  // nothing. A GET goes to the link's real address, fragment and all; anything
+  // else is turned away without being treated as a reveal.
+  app.all('/s/:token/*rest', revealLimiter, (req, res) => {
+    const token = String(req.params.token).toLowerCase();
+    if (!TOKEN.test(token)) return res.status(404).render('destroyed');
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      return res.redirect(301, `/s/${token}`);
+    }
+    res.status(404).render('refused', {
+      heading: 'That address is not quite right',
+      message:
+        'There is something extra after the link’s token, so nothing was revealed and ' +
+        'nothing was changed. Open the secret’s own address to reveal it.',
+      back: { href: `/s/${token}`, label: 'Go to the secret' }
+    });
   });
 
   /* ----------------------------------------------------- errors & fallback */

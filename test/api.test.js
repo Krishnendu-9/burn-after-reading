@@ -269,6 +269,46 @@ test('HSTS is sent over HTTPS only, and HTTPS is only believed from a trusted pr
   }
 });
 
+test('creates are counted per IPv6 /48, so one allocation cannot multiply its budget', async () => {
+  // A single /48 holds 256 /56 networks. Counted per /56, each would get its
+  // own 20 creates per 15 minutes and 100 a day.
+  const proxied = await otherApp({ trustProxy: 1 });
+  const create = (address) =>
+    fetch(proxied.url('/api/secrets'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': address },
+      body: JSON.stringify({ message: 'from somewhere in one /48' })
+    });
+
+  try {
+    for (let i = 1; i <= 20; i += 1) {
+      const network = i.toString(16).padStart(2, '0');
+      const response = await create(`2001:db8:aaaa:${network}00::1`);
+      assert.equal(response.status, 201, `create ${i}`);
+    }
+    // A 21st /56 in the same /48 shares the spent budget.
+    assert.equal((await create('2001:db8:aaaa:ff00::1')).status, 429);
+    // Another /48 has its own.
+    assert.equal((await create('2001:db8:bbbb::1')).status, 201);
+  } finally {
+    await proxied.close();
+  }
+});
+
+test('reveals are still counted per /56, so neighbours in a /48 keep their own budget', async () => {
+  const proxied = await otherApp({ trustProxy: 1 });
+  const open = (address) =>
+    fetch(proxied.url(`/s/${crypto.randomUUID()}`), { headers: { 'X-Forwarded-For': address } });
+
+  try {
+    for (let i = 0; i < 60; i += 1) await (await open('2001:db8:cccc:0100::1')).text();
+    assert.equal((await open('2001:db8:cccc:0100::2')).status, 429, 'same /56');
+    assert.equal((await open('2001:db8:cccc:0200::1')).status, 200, 'another /56 in the /48');
+  } finally {
+    await proxied.close();
+  }
+});
+
 test('the request log names every reveal path /s/:token, whatever its spelling', async () => {
   const logged = await otherApp({ logRequests: true });
   const token = '6f1c2d3e-4a5b-4c6d-8e7f-9a0b1c2d3e4f';

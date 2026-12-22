@@ -40,11 +40,28 @@ export const rateLimitLogger = {
   error: (error, context) => report('error', error, context)
 };
 
+/**
+ * IPv6 addresses are counted by network, not one by one: a single host is
+ * usually handed a whole /64, so per-address counting would give it billions
+ * of budgets. Reads and page views use express-rate-limit's default, /56.
+ */
+const DEFAULT_IPV6_SUBNET = 56;
+
+/**
+ * Creates are what fill storage, so they are counted per /48, the largest
+ * block routinely handed to one customer (free tunnel brokers included).
+ * Counted per /56, one such block would be 256 separate budgets. A /48 shared
+ * by many people, a university for one, shares a budget; the cost of that is
+ * a 429, while the alternative is one person filling storage for everyone.
+ */
+const CREATE_IPV6_SUBNET = 48;
+
 /** Counts live in SQLite, so they survive restarts and are shared by processes. */
-function limiter({ name, limit, message, windowMs = FIFTEEN_MINUTES }) {
+function limiter({ name, limit, message, windowMs = FIFTEEN_MINUTES, ipv6Subnet = DEFAULT_IPV6_SUBNET }) {
   return rateLimit({
     windowMs,
     limit,
+    ipv6Subnet,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     store: new SqliteRateLimitStore(name),
@@ -65,6 +82,7 @@ function limiter({ name, limit, message, windowMs = FIFTEEN_MINUTES }) {
 export const createLimiter = limiter({
   name: 'create',
   limit: 20,
+  ipv6Subnet: CREATE_IPV6_SUBNET,
   message: 'Too many secrets created from this address. Try again in a few minutes.'
 });
 
@@ -72,12 +90,14 @@ export const createLimiter = limiter({
  * The 15-minute limit alone lets one address store 20 × 4 × 24 × 7 = 13,440
  * week-long secrets, more than the whole storage ceiling, so a single client
  * could lock everyone else out. A day's budget of 100 caps one address at 700
- * live rows. Counted against the address, never stored with the secret.
+ * live rows. Counted against the address, never stored with the secret. What
+ * many addresses together can do is bounded by the storage shares in db.js.
  */
 export const createDailyLimiter = limiter({
   name: 'create-daily',
   limit: 100,
   windowMs: ONE_DAY,
+  ipv6Subnet: CREATE_IPV6_SUBNET,
   message: 'Too many secrets created from this address today. Try again tomorrow.'
 });
 

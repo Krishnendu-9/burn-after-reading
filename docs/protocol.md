@@ -86,8 +86,15 @@ than the server's own (including `null`) is refused the same way.
 The client appends `#<key>` to `url` itself, and should report the expiry from
 `expiresInHours`, which is what was granted. Errors are `{ "error": "…" }`, with
 `400` (malformed), `403` (from another site, as above), `413` (too long), `429`
-(rate limited: 20 per 15 minutes and 100 per day per address) or `503`
-(storage full).
+(rate limited: 20 per 15 minutes and 100 per day per address, counting an IPv6
+address by its /48) or `503`. A `503` carries `Retry-After` and means one of:
+
+- storage is full;
+- storage for secrets that last this long is full, but a shorter `ttlHours`
+  may still fit ([ADR 0008](adr/0008-reserve-storage-for-short-lived-secrets.md));
+- too many passphrases are being processed; nothing was stored.
+
+Request bodies are limited to 64 KB of JSON.
 
 ### Reveal: `POST /api/secrets/<token>/reveal`
 
@@ -103,11 +110,13 @@ as a wrong attempt.
 | `404` | `{ "status": "exhausted", "error": "…" }` | That was the fifth wrong passphrase; destroyed. |
 | `404` | `{ "status": "gone", "error": "…" }` | Already read, expired, or never existed. Deliberately indistinguishable. |
 | `500` | `{ "status": "unreadable", "error": "…" }` | The server can't decrypt it (its key changed). Not used up. |
+| `503` | `{ "status": "busy", "error": "…" }` | Too many passphrases are being checked. Not used up, and no attempt counted. Retry after `Retry-After` seconds. |
 | `429` | `{ "error": "…" }` | Rate limited (60 per 15 minutes per address). |
 
 `GET /s/<token>` and `POST /s/<token>` are the browser's version of the same
 steps. The `GET` never reads the database, so it says nothing about whether a
-secret exists.
+secret exists. Other spellings of the address, and addresses with anything
+after the token, redirect to `/s/<token>`; the fragment survives a redirect.
 
 ### Operations
 
