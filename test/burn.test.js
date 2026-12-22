@@ -195,6 +195,42 @@ test('a cross-site POST cannot burn a secret, and is not told it did', async () 
   assert.equal(legitimate.status, 200);
 });
 
+test('a browser too old for Sec-Fetch-Site is judged by its Origin header', async () => {
+  const { body } = await createSecret(app, 'old-browser csrf target');
+  const post = (origin) =>
+    fetch(app.url(`/s/${body.token}`), { method: 'POST', headers: { Origin: origin } });
+
+  // Another site, or one hiding behind "null" with its own no-referrer policy.
+  for (const origin of ['https://evil.example', 'null', app.url('').replace('http:', 'https:')]) {
+    const forged = await post(origin);
+    assert.equal(forged.status, 403, origin);
+    assert.match(await forged.text(), /turned away/, origin);
+  }
+  assert.equal(app.db.countLive(body.token), 1, 'the secret survived every forged request');
+
+  // This site's own page, reached at the address the request came in on.
+  const own = await post(app.url(''));
+  assert.equal(own.status, 200);
+  assert.match(await own.text(), /old-browser csrf target/);
+});
+
+test('an old browser on another site cannot create secrets either; BASE_URL counts as this site', async () => {
+  const create = (origin) =>
+    fetch(app.url('/api/secrets'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ message: 'from an old browser' })
+    });
+
+  const forged = await create('https://evil.example');
+  assert.equal(forged.status, 403);
+  assert.match((await forged.json()).error, /other sites/);
+
+  // bootTestApp's BASE_URL is http://127.0.0.1, without the port: a proxy's
+  // public address, as far as the app can tell.
+  assert.equal((await create('http://127.0.0.1')).status, 201);
+});
+
 /* ------------------------------------------------------------------ expiry */
 
 test('an expired secret is unreadable and never returns its payload', async () => {
@@ -739,7 +775,8 @@ test('secret pages are marked no-store and carry a CSP', async () => {
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
   assert.match(response.headers.get('permissions-policy'), /camera=\(\)/);
-  assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+  // Not no-referrer, which would make the site's own POSTs send Origin: null.
+  assert.equal(response.headers.get('referrer-policy'), 'same-origin');
 });
 
 test('bundled assets are cached for a year; pages still are not', async () => {

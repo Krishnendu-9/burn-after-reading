@@ -73,22 +73,69 @@ const OPENED_BUT_NOT_SHOWN =
 const isoUtc = (sqliteTime) => `${sqliteTime.replace(' ', 'T')}Z`;
 
 /**
- * CSRF guard for the routes that change state. Browsers send Sec-Fetch-Site
- * on every request; anything but same-origin is another site acting on its
- * visitors' behalf. Non-browser clients send no header and are let through.
+ * Whether a request was sent by another site's page, acting on its visitor's
+ * behalf.
+ *
+ * Current browsers send Sec-Fetch-Site on every request, and anything but
+ * same-origin is refused. Browsers too old for it (Safari before 16.4, for
+ * one) still send Origin on a POST, so that is checked instead. It works
+ * because Referrer-Policy is `same-origin`: under `no-referrer` a browser
+ * sends `Origin: null` even from this site's own pages, and another site can
+ * send `null` too, so the two could not be told apart. `null` is refused.
+ *
+ * Clients that send neither header (curl, the CLI) are not browsers acting
+ * for someone else, so they are let through.
+ *
+ * @param {import('express').Request} req
+ * @param {string | null} ownOrigin the origin of BASE_URL
+ */
+function isCrossSite(req, ownOrigin) {
+  const fetchSite = req.get('sec-fetch-site');
+  if (fetchSite) return fetchSite !== 'same-origin';
+
+  const origin = req.get('origin');
+  if (origin === undefined) return false;
+  if (origin === ownOrigin) return false;
+  // The address the request actually came in on, which differs from BASE_URL
+  // when the site is reached by another name (localhost, a LAN address).
+  return origin !== `${req.protocol}://${req.get('host')}`;
+}
+
+/**
+ * CSRF guard for the routes that change state; see isCrossSite().
  *
  * A refused reveal gets its own page, not "destroyed": the secret was not
  * touched, and that page would tell main.js to discard the link's key.
+ *
+ * @param {string} baseUrl
+ * @returns {import('express').RequestHandler}
  */
-function sameOriginOnly(req, res, next) {
-  const fetchSite = req.get('sec-fetch-site');
-  if (!fetchSite || fetchSite === 'same-origin') return next();
+function sameOriginGuard(baseUrl) {
+  /** @type {string | null} */
+  let ownOrigin = null;
+  try {
+    ownOrigin = new URL(baseUrl).origin;
+  } catch {
+    // Not a URL: only the request's own address counts as this site.
+  }
 
+  return (req, res, next) => {
+    if (!isCrossSite(req, ownOrigin)) return next();
+    refuseCrossSite(req, res);
+  };
+}
+
+/**
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ */
+function refuseCrossSite(req, res) {
   if (wantsJson(req)) {
     return res.status(403).json({ error: 'Requests from other sites are not accepted.' });
   }
 
-  const token = req.params.token?.toLowerCase();
+  const raw = req.params.token;
+  const token = typeof raw === 'string' ? raw.toLowerCase() : undefined;
   res.status(403).render('refused', {
     heading: 'That request was turned away',
     message:
@@ -243,6 +290,8 @@ export function createApp({
   if (metricsToken !== null) mountMetrics(app, metricsToken);
 
   app.use(globalLimiter);
+
+  const sameOriginOnly = sameOriginGuard(baseUrl);
 
   /* ---------------------------------------------------------------- routes */
 

@@ -86,6 +86,21 @@ test('only ciphertext leaves the sender’s page, and the link opens exactly onc
   expect(readerProblems).toEqual([]);
 });
 
+test('this site’s own POSTs carry its real Origin, which the check for older browsers relies on', async ({ page, browser }) => {
+  // Under Referrer-Policy: no-referrer, browsers send "Origin: null" even from
+  // the site's own pages, and the server could not tell them from another site.
+  const created = page.waitForRequest((r) => r.url().endsWith('/api/secrets'));
+  const link = await createSecret(page, `origin check ${Date.now()}`);
+  const origin = new URL(page.url()).origin;
+  expect(await (await created).headerValue('origin')).toBe(origin);
+
+  const reader = await browser.newPage();
+  await reader.goto(link);
+  const revealed = reader.waitForRequest((r) => r.method() === 'POST');
+  await submitReveal(reader);
+  expect(await (await revealed).headerValue('origin')).toBe(origin);
+});
+
 test('the passphrase never reaches the server, and a wrong one costs an attempt, not the secret', async ({ page, browser }) => {
   const problems = await watch(page);
   const message = `protected ${Date.now()}`;

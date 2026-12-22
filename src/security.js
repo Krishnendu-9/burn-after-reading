@@ -45,8 +45,10 @@ export function securityHeaders(req, res, next) {
   // Secrets must never be retained by a browser, proxy, or CDN.
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   res.set('Content-Security-Policy', contentSecurityPolicy(nonce));
-  // Keeps the token out of the Referer header on any outbound navigation.
-  res.set('Referrer-Policy', 'no-referrer');
+  // No Referer leaves for another site, so the token never travels in one.
+  // Not `no-referrer`: that also makes browsers send `Origin: null` on this
+  // site's own POSTs, which would defeat the Origin check in app.js.
+  res.set('Referrer-Policy', 'same-origin');
   res.set('X-Content-Type-Options', 'nosniff');
   res.set('X-Frame-Options', 'DENY');
   res.set('Cross-Origin-Opener-Policy', 'same-origin');

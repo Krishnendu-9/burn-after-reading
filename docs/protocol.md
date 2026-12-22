@@ -62,9 +62,10 @@ must.
 
 ## HTTP API
 
-All bodies are JSON. Clients that aren't browsers should send no
-`Sec-Fetch-Site` header. Browsers send one, and anything other than
-`same-origin` is refused with `403`.
+All bodies are JSON. Clients that aren't browsers should send neither
+`Sec-Fetch-Site` nor `Origin`. Browsers send `Sec-Fetch-Site`, and anything
+other than `same-origin` is refused with `403`. Without it, an `Origin` other
+than the server's own (including `null`) is refused the same way.
 
 ### Create: `POST /api/secrets`
 

@@ -29,7 +29,7 @@ Last reviewed 2026-12-19.
 | **Check whether a protected secret is unread** | A bounded, documented exception: four wrong attempts answer `401`, and the fifth destroys the secret. | `burn.test.js`: *five wrong attempts destroy the secret* |
 | **Watch the metrics for the moment of reveal** | `/metrics` exists only with `METRICS_TOKEN`, and the token comparison runs in constant time over SHA-256 digests. | `api.test.js`: */metrics answers only to the configured bearer token* · *without METRICS_TOKEN there is no /metrics…* |
 | **Find tokens in the logs** | Paths under `/s/` and any UUID elsewhere in a path are redacted; request bodies are never logged. | `infra.test.js`: *every spelling of a secret URL is redacted…* · `burn.test.js`: *an error on a reveal never writes the token to the logs* · *a malformed body is never written to the logs* |
-| **Leak the token through `Referer` or a cache** | `Referrer-Policy: no-referrer` and `Cache-Control: no-store` on every page. | `burn.test.js`: *secret pages are marked no-store and carry a CSP* |
+| **Leak the token through `Referer` or a cache** | `Referrer-Policy: same-origin` (no `Referer` ever leaves for another site) and `Cache-Control: no-store` on every page. | `burn.test.js`: *secret pages are marked no-store and carry a CSP* |
 | **Leave the key in browser history** | The page moves `#key` from the URL into `sessionStorage` and deletes it after the reveal (residual: the global history records the first URL). | `reveal.spec.js`: *only ciphertext leaves the sender’s page…* (Back finds no key, in three engines) · `link-key.test.js` |
 
 ## Acting through someone's browser
@@ -37,6 +37,7 @@ Last reviewed 2026-12-19.
 | Attack | Defence | Evidence |
 | --- | --- | --- |
 | **CSRF: another site burns a secret or creates them** | `POST` routes refuse any `Sec-Fetch-Site` other than `same-origin`. There are no cookies, so there's no session to ride. | `burn.test.js`: *a cross-site POST cannot burn a secret, and is not told it did* · *another site cannot create secrets through its visitors* · `api.test.js`: *a cross-site JSON reveal is refused…* |
+| **The same, from a browser too old for `Sec-Fetch-Site`** | Without it, an `Origin` other than this site's, or `null`, is refused. `Referrer-Policy` is `same-origin` so that this site's own POSTs carry their real `Origin`; under `no-referrer` they send `null`, like a hostile page can. | `burn.test.js`: *a browser too old for Sec-Fetch-Site is judged by its Origin header* · *an old browser on another site cannot create secrets either…* · `reveal.spec.js`: *this site’s own POSTs carry its real Origin…* (three engines) |
 | **Link previews burn the secret** | Burning needs a `POST`, which preview bots don't send. | `burn.test.js`: *GET does not burn the secret, however many times it is fetched* |
 | **XSS through a secret's contents** | EJS escapes all output; the client only writes `textContent`; CSP allows no inline script except one per-request nonce; Trusted Types with no allowed policies. | `reveal.spec.js`: *Trusted Types are enforced…* and a CSP-violation watch on every page · `burn.test.js`: CSP assertions |
 | **Clickjacking the reveal button** | `frame-ancestors 'none'` and `X-Frame-Options: DENY`. | `burn.test.js`: *secret pages are marked no-store and carry a CSP* |
