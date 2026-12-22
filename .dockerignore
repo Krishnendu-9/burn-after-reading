@@ -20,3 +20,7 @@ README.md
 Dockerfile
 .dockerignore
 npm-debug.log*
+browser/
+playwright.config.js
+cli/
+scripts/bench.js
