@@ -1,0 +1,10 @@
+{
+  "include": ["src/**", "cli/**"],
+  "exclude": ["src/client/main.js", "**/*.d.ts"],
+  "reporter": ["text", "html"],
+  "reports-dir": "coverage",
+  "check-coverage": true,
+  "lines": 90,
+  "branches": 80,
+  "functions": 85
+}
