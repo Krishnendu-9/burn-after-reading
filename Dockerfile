@@ -5,7 +5,7 @@
 
 # ---------------------------------------------------------------- build ----
 # Full dependency tree, used only to compile the front end.
-FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS build
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS build
 
 WORKDIR /app
 
@@ -22,7 +22,7 @@ RUN npm run build
 # ----------------------------------------------------------------- deps ----
 # Production dependencies only, installed where npm exists; the runtime image
 # has no npm, no shell and no package manager.
-FROM node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64 AS deps
+FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS deps
 
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -42,7 +42,7 @@ RUN mkdir -p /app/data && chown 1000:1000 /app/data && chmod 700 /app/data
 # -------------------------------------------------------------- runtime ----
 # Distroless: Node and its libraries, nothing else. Same Debian release as the
 # stages above, so the native module's libc matches.
-FROM gcr.io/distroless/nodejs22-debian13@sha256:18f67e49ad9ef8a4d7751b6a952a7aeb76dda844543562724a4488866e933758 AS runtime
+FROM gcr.io/distroless/nodejs22-debian13@sha256:18cfb30cddc42315df630272b093422e18cc692168fc5c0d46b201a1735c250b AS runtime
 
 ENV NODE_ENV=production
 WORKDIR /app
