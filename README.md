@@ -91,7 +91,7 @@ taken as an argument, where the process list would show it.
 | `npm test` | About 200 tests on Node's built-in runner: HTTP routes, crypto, races, load shedding, the CLI, protocol vectors |
 | `npm run test:browser` | Playwright in Chromium, Firefox and WebKit against the real server, plus axe-core WCAG 2.1 AA checks in light and dark mode |
 | `npm run test:coverage` | The suite under c8, gated at 90% lines (currently ~96%) |
-| `npm run test:mutation` | Stryker, gated at a 70% score (about 89% on 22 December 2026); the report is in `reports/mutation/` |
+| `npm run test:mutation` | Stryker, gated at a 70% score (about 85% in CI on 22 December 2026); the report is in `reports/mutation/` |
 | `npm run typecheck` · `npm run lint` | `tsc` over the JSDoc in strict mode; ESLint, which keeps `console` out of `src/` so logs go through the redactor |
 | `npm run bench` · `npm run loadtest` | Asset latency during a burst of passphrase checks; requests per second for each kind of request |
 
