@@ -4,7 +4,7 @@
 [![CodeQL](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/codeql.yml/badge.svg)](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Krishnendu-9/burn-after-reading/badge)](https://scorecard.dev/viewer/?uri=github.com/Krishnendu-9/burn-after-reading)
 
-Share a password, API key, or note through a link that works **exactly once**.
+Share a password, API key, or note through a link that can be read **only once**.
 It's encrypted in your browser (or the CLI) before it's sent, the key travels
 only in the link's `#fragment`, and the server deletes the row the moment it's
 read. Unread secrets expire after 1 hour, 1 day or 7 days.
@@ -20,7 +20,7 @@ Each claim links to the code that does it and the test that proves it.
 
 | | What | Where | Proven by |
 | --- | --- | --- | --- |
-| 🏁 | **Exactly one reader under concurrency.** The `DELETE`, not the `SELECT`, decides who gets the secret, so no lock is held across the async scrypt. | [`burnSecret`](src/db.js) · [ADR 0002](docs/adr/0002-delete-decides-the-winner.md) | 8 threads racing one row: [`race.test.js`](test/race.test.js) |
+| 🏁 | **At most one reader, even under concurrency.** The `DELETE`, not the `SELECT`, decides who gets the secret, so no lock is held across the async scrypt. Delivery is at most once by design: a secret can be lost, never read twice. | [`burnSecret`](src/db.js) · [ADR 0002](docs/adr/0002-delete-decides-the-winner.md) · [ADR 0007](docs/adr/0007-at-most-once.md) | 8 threads racing one row: [`race.test.js`](test/race.test.js) |
 | 🙈 | **No read receipts, safe from link previews.** `GET` never touches the database, so live, burned and invented links look identical; only a `POST` burns. | [`app.js`](src/app.js) · [ADR 0001](docs/adr/0001-two-step-reveal.md) | [`burn.test.js`](test/burn.test.js) |
 | 🔑 | **The server never sees the key or the passphrase.** The key stays in `#fragment`; the passphrase becomes a PBKDF2 stand-in salted with the key, while the server still enforces 5 attempts. | [`e2e.js`](src/client/e2e.js) · [ADR 0003](docs/adr/0003-key-in-the-fragment.md) | Request bodies checked in Chromium, Firefox and WebKit: [`reveal.spec.js`](browser/reveal.spec.js) |
 | 🧷 | **Tamper-evident rows.** Token, expiry and flags are GCM associated data, so a moved payload, an extended expiry or a flipped flag fails to decrypt. Old payloads still read; a new one can't be downgraded. | [`crypto.js`](src/crypto.js) · [ADR 0005](docs/adr/0005-bind-the-row-into-the-ciphertext.md) | [`crypto.test.js`](test/crypto.test.js) |
@@ -100,14 +100,35 @@ other users could read it in the process list. Run `npm link` once to get
 | --- | --- |
 | `npm test` | Unit and integration suite on Node's built-in runner: HTTP routes, crypto, races, CLI, protocol vectors |
 | `npm run test:browser` | Playwright in Chromium, Firefox and WebKit, against the real server, plus axe-core WCAG 2.1 AA checks of every page in light and dark mode ([`browser/`](browser/)) |
-| `npm run test:coverage` | The suite under c8, failing below 90% lines, 80% branches and 85% functions (currently ~94% of lines) |
-| `npm run test:mutation` | Stryker: mutates the code under `src/` and checks that a test fails each time. Fails below a 70% score (currently 87%, with `crypto.js` at 93% and `concurrency.js` at 100%); the report is in `reports/mutation/` |
+| `npm run test:coverage` | The suite under c8, failing below 90% lines, 80% branches and 85% functions (currently ~95% of lines) |
+| `npm run test:mutation` | Stryker: mutates the code under `src/` and checks that a test fails each time. Fails below a 70% score (about 85% on 19 December 2026, with `crypto.js` at 95% and `concurrency.js` at 100%; mutants that hang count as caught, so the figure moves a few points between runs); the report is in `reports/mutation/` |
 | `npm run typecheck` | `tsc` over the JavaScript and its JSDoc, in strict mode |
 | `npm run lint` | ESLint, including a rule that keeps `console` out of `src/` (logs go through the redactor) |
 | `npm run bench` | Static-asset latency during a burst of passphrase checks, with and without the scrypt cap |
+| `npm run loadtest` | Requests per second and latency for each kind of request, one process, 32 connections ([below](#performance)) |
 
 The first time you run the browser tests, install the browsers with
 `npx playwright install chromium firefox webkit`.
+
+### Performance
+
+One process on a laptop (Intel i5-12450H, Windows 11, Node 26), with the load
+generator on the same machine. The ranges cover two runs, 32 connections each.
+CI runs the same test on Linux and posts the table on each run's summary page.
+
+| Request | Per second | p50 | p99 |
+| --- | --- | --- | --- |
+| Confirmation page (`GET /s/<token>`) | 870–1,010 | 27–35 ms | 73 ms |
+| Create (`POST /api/secrets`) | 1,060–1,260 | 22–29 ms | 45–63 ms |
+| Reveal, after its own create | 750–925 pairs | 15–18 ms | 47–87 ms |
+| Passphrase reveal, after its own create | 24–25 pairs | 630–680 ms | 750–770 ms |
+
+Everything but passphrase secrets runs at about a thousand requests a second.
+Passphrase secrets are deliberately slow: scrypt takes about 100 ms, and at
+most three run at once ([ADR 0006](docs/adr/0006-cap-scrypt-below-the-thread-pool.md)),
+so the queue sets their latency. That cap is also what keeps everything else
+responsive during a burst of guesses. Beyond one machine, see
+[ADR 0004](docs/adr/0004-sqlite-for-everything.md#how-this-would-scale).
 
 ## API
 
@@ -124,8 +145,12 @@ The full wire format, status codes and test vectors are in
 | `GET /metrics` | Prometheus counters, only when `METRICS_TOKEN` is set, and only with that bearer token. |
 
 Both `POST` routes refuse requests that a browser marks as coming from another
-site (`Sec-Fetch-Site`). Clients that send no such header, like `curl` and the
-CLI, are unaffected.
+site (`Sec-Fetch-Site`), or, from browsers too old to send that, whose `Origin`
+is another site or `null`. Clients that send neither header, like `curl` and
+the CLI, are unaffected. `Referrer-Policy` is `same-origin` rather than
+`no-referrer` for this reason: under `no-referrer`, browsers send `Origin: null`
+from the site's own pages too, which the browser tests confirm in all three
+engines.
 
 ## Project layout
 
@@ -145,7 +170,7 @@ views/                   EJS pages
 test/                    node:test suite        browser/   Playwright suite
 docs/                    protocol.md + vectors, adr/ (design decisions), deploy.md, security-assessment.md
 deploy/                  Caddy and Cloudflare Tunnel compose overrides
-scripts/                 keygen.js, bench.js
+scripts/                 keygen.js, bench.js, loadtest.js
 ```
 
 ## Configuration
@@ -163,6 +188,7 @@ scripts/                 keygen.js, bench.js
 | `PORT` · `DATABASE_PATH` · `MAX_SECRETS` | Defaults: `3000`, `data/app.db`, `10000` stored rows. |
 | `LOG_REQUESTS` · `LOG_FORMAT` | Per-request logs, with tokens redacted; `text` or `json`. |
 | `REPO_URL` · `AUTHOR_NAME` | Optional GitHub links and footer credit. |
+| `DEMO_MODE` | `1` for a public demo: a banner on every page, and every secret expires within the hour. See [`docs/deploy.md`](docs/deploy.md#as-a-public-demo). |
 
 Rate limits are per IP address: 20 creates per 15 minutes and 100 per day,
 60 reveals and 300 requests per 15 minutes. The daily cap stops a single
@@ -277,6 +303,10 @@ some of them; no code change removes them.
   read access to the database can copy a payload without burning it.
 - **Nothing proves who created a secret.** Identify the sender by the channel
   the link arrived on.
+- **A secret can be lost unread.** The burn commits before the response is
+  sent, so a crash or a dropped connection in between loses the secret, and
+  the reader sees it as destroyed. The alternative, delivering it twice, would
+  hide an interception ([ADR 0007](docs/adr/0007-at-most-once.md)).
 
 ## Reporting a vulnerability
 
@@ -286,7 +316,63 @@ Privately, please; see [`SECURITY.md`](SECURITY.md).
 
 The reasoning behind the main choices, and what each one costs, is in
 [`docs/adr/`](docs/adr/): two-step reveal, single-winner burn, key in the
-fragment, SQLite only, row binding, and the scrypt cap.
+fragment, SQLite only, row binding, the scrypt cap, and at-most-once delivery.
+
+## Prior art
+
+One-time secret links are not a new idea, and the key-in-the-fragment design
+is shared with mature tools. If you need one for real work, use one of these:
+
+- [**Yopass**](https://github.com/jhaals/yopass) encrypts in the browser with
+  OpenPGP, keeps the key in the fragment, and deletes one-time secrets on
+  first retrieval.
+- [**PrivateBin**](https://github.com/PrivateBin/PrivateBin) is an
+  end-to-end encrypted pastebin (AES-256-GCM in the browser, key in the
+  fragment). It has a burn-after-reading option, and since 1.7 it has a
+  confirmation step that protects against link previews.
+- [**OneTimeSecret**](https://github.com/onetimesecret/onetimesecret) encrypts
+  on the server, so the server sees each secret before encrypting it. A secret
+  can also require a passphrase to view.
+- [**Bitwarden Send**](https://bitwarden.com/help/send-encryption/) keeps the
+  key in the fragment, with an access count, an expiry and an optional
+  password that gates access but plays no part in the encryption. It's part of
+  a Bitwarden account.
+
+What this project adds is depth on a few points, rather than a new product:
+
+- **The passphrase is an encryption layer and attempt-limited, and for
+  secrets made in the browser or the CLI the server never sees it.** The
+  client sends a stand-in derived from the passphrase and the link's key, so
+  the server can't test guesses without the link. It still enforces five
+  attempts ([ADR 0003](docs/adr/0003-key-in-the-fragment.md)).
+- **Opening a link never reads the database.** Live, burned and invented links
+  get the same page, so polling a link can't serve as a read receipt
+  ([ADR 0001](docs/adr/0001-two-step-reveal.md)).
+- **Stored rows are bound to their metadata.** Moving a payload, extending an
+  expiry or flipping a flag in the database makes it unreadable
+  ([ADR 0005](docs/adr/0005-bind-the-row-into-the-ciphertext.md)).
+- **Each guarantee is written down and tested:** a race test across threads,
+  browser tests in three engines, protocol test vectors checked against two
+  implementations, mutation testing, and a decision record for each trade-off.
+
+## Status and roadmap
+
+**Complete.** The scope above is built, tested and documented. From here, the
+work is maintenance: dependency updates (Dependabot), security fixes, and
+answering reported issues.
+
+Deliberately left for later, each with its design already written down:
+
+- **More than one machine.** Storage behind an interface, with a Postgres
+  version (`DELETE … RETURNING` after the unseal) and rate limits in Redis.
+  The same race test would run against both
+  ([ADR 0004](docs/adr/0004-sqlite-for-everything.md#how-this-would-scale)).
+- **Verifiable page code.** Reproducible builds with the bundle's hashes
+  published in a signed release, and a `bar verify` command that checks what a
+  server actually serves. This narrows the "malicious operator" limitation
+  above. It can't remove it.
+- **A retry key for dropped connections**, if secrets are ever seen being lost
+  in delivery ([ADR 0007](docs/adr/0007-at-most-once.md#alternatives)).
 
 ## License
 
