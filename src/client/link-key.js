@@ -14,7 +14,7 @@
  * be worse.
  *
  * Out of reach: the browser's global history records the original URL, key
- * included, before any script runs (see the README's known limitations).
+ * included, before any script runs (see docs/threat-model.md, known limitations).
  *
  * No DOM access, so the unit tests run this exact file under Node; the
  * browser tests run it for real.

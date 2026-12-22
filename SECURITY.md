@@ -21,15 +21,16 @@ In scope: the server (`server.js`, `src/`), the pages it serves (`views/`,
 [`docs/protocol.md`](docs/protocol.md).
 
 Out of scope, because they are documented trade-offs rather than bugs (see
-the README's threat model and known limitations):
+the [threat model](docs/threat-model.md) and its known limitations):
 
 - A malicious operator modifying the code they serve.
 - Whoever holds a link without a passphrase reading the secret.
 - Someone with the link but not the passphrase destroying a protected secret
   with five wrong attempts.
 - Copies of a link kept by browser history, clipboards or chat apps.
-- Volumetric denial of service. The rate limits and storage ceiling bound
-  abuse from a single address, not from a botnet.
+- Volumetric denial of service. Rate limits bound each address, and storage
+  shares keep 1-hour secrets available, but a large flood kept up from many
+  networks can still block new secrets while it lasts.
 
 ## Supported versions
 

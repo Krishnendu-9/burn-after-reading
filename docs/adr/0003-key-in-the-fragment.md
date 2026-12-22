@@ -35,7 +35,7 @@ The exact derivation is specified in [`docs/protocol.md`](../protocol.md).
   malicious operator could ship a modified page. That limit applies to every
   web-delivered end-to-end tool; the CLI avoids it.
 - The browser's global history records the full link, key included, before
-  any script runs. See the README's known limitations.
+  any script runs. See the [threat model](../threat-model.md#known-limitations).
 
 ## Alternatives
 

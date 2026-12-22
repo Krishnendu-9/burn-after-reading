@@ -2,10 +2,10 @@
 
 The attacks considered against this project, what stops each one, and the test
 that shows it. Test names are given exactly, so `node --test --test-name-pattern
-"<name>"` runs any one of them. Residual risks point to the README's known
-limitations.
+"<name>"` runs any one of them. Residual risks point to the
+[known limitations](threat-model.md#known-limitations).
 
-Last reviewed 2026-12-19.
+Last reviewed 2026-12-22.
 
 ## Getting at a secret
 
@@ -19,7 +19,7 @@ Last reviewed 2026-12-19.
 | **Guess a token** | UUID v4, 122 random bits; reveals are rate limited. | `burn.test.js`: *something that is not a token gets the destroyed page without a lookup* |
 | **Guess a passphrase online** | Five attempts, then the secret is destroyed. Attempts are counted in an immediate transaction, so parallel guesses can't share one count. | `burn.test.js`: *five wrong attempts destroy the secret* · *simultaneous wrong passphrases are each counted* |
 | **Race the recipient for the same link** | The `DELETE`, not the `SELECT`, picks exactly one winner ([ADR 0002](adr/0002-delete-decides-the-winner.md)). | `race.test.js`: *8 threads racing the same link: exactly one wins* · `burn.test.js`: *ten simultaneous reveals of the same link: exactly one gets the secret* |
-| **Learn the passphrase from the server** | End-to-end clients send a PBKDF2 stand-in salted with the link's key. | `burn.test.js`: *the stand-in helpers.js sends opens the passphrase layer; the passphrase itself does not* · `reveal.spec.js`: *the passphrase never reaches the server…* (real browsers, request bodies inspected) |
+| **Learn the passphrase from the server** | End-to-end clients send a PBKDF2 stand-in salted with the link's key. A page that has the key but no WebCrypto to derive the stand-in (a plain-HTTP address) refuses to submit at all, rather than sending the passphrase as typed. | `burn.test.js`: *the stand-in helpers.js sends opens the passphrase layer; the passphrase itself does not* · `reveal.spec.js`: *the passphrase never reaches the server…* · *a browser that cannot use the link’s key is not allowed to reveal…* (real browsers, request bodies inspected) |
 
 ## Learning about a secret without reading it
 
@@ -38,10 +38,11 @@ Last reviewed 2026-12-19.
 | --- | --- | --- |
 | **CSRF: another site burns a secret or creates them** | `POST` routes refuse any `Sec-Fetch-Site` other than `same-origin`. There are no cookies, so there's no session to ride. | `burn.test.js`: *a cross-site POST cannot burn a secret, and is not told it did* · *another site cannot create secrets through its visitors* · `api.test.js`: *a cross-site JSON reveal is refused…* |
 | **The same, from a browser too old for `Sec-Fetch-Site`** | Without it, an `Origin` other than this site's, or `null`, is refused. `Referrer-Policy` is `same-origin` so that this site's own POSTs carry their real `Origin`; under `no-referrer` they send `null`, like a hostile page can. | `burn.test.js`: *a browser too old for Sec-Fetch-Site is judged by its Origin header* · *an old browser on another site cannot create secrets either…* · `reveal.spec.js`: *this site’s own POSTs carry its real Origin…* (three engines) |
+| **DNS rebinding against an instance on someone's own machine** | A rebinding page counts as same-origin, so the check above doesn't stop it. It gains nothing: revealing needs a token, tokens are 122 random bits, and nothing lists or confirms them (`GET` never reads the database). Creates it could make are rate limited and expire. Host-header allowlisting was left out because it breaks LAN and health-check access for no gain here. | `burn.test.js`: *GET gives away nothing about whether a secret is still live* · *something that is not a token gets the destroyed page without a lookup* |
 | **Link previews burn the secret** | Burning needs a `POST`, which preview bots don't send. | `burn.test.js`: *GET does not burn the secret, however many times it is fetched* |
 | **XSS through a secret's contents** | EJS escapes all output; the client only writes `textContent`; CSP allows no inline script except one per-request nonce; Trusted Types with no allowed policies. | `reveal.spec.js`: *Trusted Types are enforced…* and a CSP-violation watch on every page · `burn.test.js`: CSP assertions |
 | **Clickjacking the reveal button** | `frame-ancestors 'none'` and `X-Frame-Options: DENY`. | `burn.test.js`: *secret pages are marked no-store and carry a CSP* |
-| **Open redirect** | The only redirect targets `/s/<token>`, built from a token that passed validation. | `burn.test.js`: *other spellings of a link are redirected to the one the reveal uses* |
+| **Open redirect** | The only redirects target `/s/<token>`, built from a token that passed validation. | `burn.test.js`: *other spellings of a link are redirected to the one the reveal uses* · *a link with something after its token goes to the secret, not to "destroyed"* |
 | **Plaintext sent over plain HTTP** | Without WebCrypto, the form says so and requires an explicit tick before sending. | `burn.test.js`: *the compose form carries the plain-HTTP warning, hidden until needed* · *the compose form can never submit the plaintext as a GET* |
 
 ## Abuse and availability
@@ -50,9 +51,12 @@ Last reviewed 2026-12-19.
 | --- | --- | --- |
 | **Leave real secrets on a public demo** | `DEMO_MODE` puts a warning on every page and caps every secret at one hour, whatever a client asks for. | `demo.test.js`: *every kind of page says it is a public demo* · *a longer expiry asked for through the API is capped at one hour…* |
 | **Fill the disk** | A 10,000-row ceiling, checked in the insert's own transaction; 20 creates per 15 minutes and 100 per day per address. | `burn.test.js`: *requests arriving together cannot overshoot the storage ceiling* · `api.test.js`: *one address cannot exceed its daily budget of creates* |
-| **Stall the server with passphrase guesses** | scrypt runs off the event loop and is capped one below the thread-pool size, so I/O always has a thread ([ADR 0006](adr/0006-cap-scrypt-below-the-thread-pool.md)). | `concurrency.test.js` · `npm run bench` |
+| **Lock everyone out by filling storage from many addresses** | Rows alive a day from now may hold a quarter of the ceiling, rows alive an hour from now three quarters, so 1-hour secrets always have room unless a flood is kept up, and recover within the hour when it stops ([ADR 0008](adr/0008-reserve-storage-for-short-lived-secrets.md)). Residual: a large, sustained botnet can still block creates while it lasts. | `burn.test.js`: *a flood of week-long secrets cannot lock out shorter ones* · `infra.test.js`: *rows alive a day from now may hold only a quarter of the ceiling* · *rows alive an hour from now may hold three quarters…* |
+| **Multiply the create budget with IPv6 addresses** | Creates are counted per /48, so one allocation is one budget; reads stay per /56. | `api.test.js`: *creates are counted per IPv6 /48, so one allocation cannot multiply its budget* · *reveals are still counted per /56…* |
+| **Stall the server with passphrase guesses** | scrypt runs off the event loop and is capped one below the thread-pool size, so I/O always has a thread. At most 64 derivations may wait; beyond that a request gets `503` with `Retry-After` and costs no attempt, and a client that disconnects while waiting leaves the queue ([ADR 0006](adr/0006-cap-scrypt-below-the-thread-pool.md)). A full store answers before any scrypt work. | `concurrency.test.js` · `busy.test.js`: *a reveal beyond the queue is turned away without costing an attempt* · *a client that gives up while queued frees its place…* · `burn.test.js`: *a full store answers before any passphrase is derived…* · `npm run bench` |
 | **Make scrypt chew a huge passphrase** | Anything longer than the creation limit counts as a wrong guess before any scrypt work. | `burn.test.js`: *a passphrase longer than any that can be set counts as a wrong guess* |
-| **Huge or malformed bodies** | A 256 KB body limit; malformed JSON answers `400`, and nothing is logged from it. | `burn.test.js`: *an oversized body is rejected without a server error* · *malformed JSON is a 400, not a 500* |
+| **Huge or malformed bodies** | Body limits sized to the largest valid request (64 KB of JSON, 128 KB of form data); malformed JSON answers `400`, and nothing is logged from it. | `burn.test.js`: *the body limits fit the largest valid request and nothing much bigger* · *malformed JSON is a 400, not a 500* |
+| **Hold connections open with slow requests (slowloris)** | Headers must arrive within 10 seconds and the whole request within 30, checked every 2; Node's defaults allow a minute for headers and five for the request. | `server.test.js`: *a client that never finishes its headers is cut off* |
 | **Dodge rate limits with `X-Forwarded-For`** | Proxy trust is off unless `TRUST_PROXY` is set, with a startup warning in production. | `infra.test.js`: *trust proxy accepts counts, booleans and named values* |
 | **Reset the limits by forcing a restart** | Counts are stored in SQLite and shared by every process. | `infra.test.js`: *counts survive a new store instance, the way they survive a restart* |
 
@@ -69,7 +73,7 @@ Last reviewed 2026-12-19.
 
 ## Not defended, by design
 
-See the README's threat model and known limitations: a malicious operator
+See the [threat model](threat-model.md) and its known limitations: a malicious operator
 shipping modified JavaScript, a bearer link without a passphrase, plaintext in
 JavaScript strings until garbage collection, no forward secrecy for
 server-encrypted secrets, `attempts` unauthenticated against database writers,

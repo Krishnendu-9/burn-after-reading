@@ -38,7 +38,7 @@ says "it may still be there" and keeps the link's key. That was false.
   next try shows "destroyed", and the sender is asked for a new link.
 - A secret is never readable twice. That is the property the threat model
   depends on: if someone else got there first, the recipient finds out
-  ([README, "Silent interception"](../../README.md#threat-model)).
+  ([threat model, "Silent interception"](../threat-model.md#what-it-protects-against)).
 - The README promises a link that "can be read only once" and "at most one
   reader", not exactly once.
 - `burn.test.js`: *a secret whose page fails to render is reported as opened,
