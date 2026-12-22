@@ -155,11 +155,12 @@ jobs:
             test-results/
           retention-days: 7
 
-  # The thread-pool benchmark from ADR 0006, on Linux. Informational: shared
-  # runners are too noisy to fail a build on timings, so the table goes to
-  # the run's summary page instead.
+  # The thread-pool benchmark from ADR 0006 and the load test, on Linux.
+  # Informational: shared runners are too noisy to fail a build on timings, so
+  # the tables go to the run's summary page instead. The load test does fail
+  # the job on a wrong answer (any status but the expected one).
   bench:
-    name: Benchmark (scrypt cap)
+    name: Benchmarks (scrypt cap, load)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -182,6 +183,12 @@ jobs:
         run: |
           node scripts/bench.js | tee bench.txt
           { echo '### Static-asset latency under a burst of passphrase checks'; echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run the load test
+        run: |
+          set -o pipefail
+          node scripts/loadtest.js | tee load.txt
+          { echo '### Requests per second, one process'; echo '```'; cat load.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
   # The tests run with every dependency installed; the image installs
   # production dependencies only and copies a subset of the files. This is the

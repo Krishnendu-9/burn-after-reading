@@ -16,6 +16,8 @@
     "keygen": "node scripts/keygen.js",
     "prebench": "vite build",
     "bench": "node scripts/bench.js",
+    "preloadtest": "vite build",
+    "loadtest": "node scripts/loadtest.js",
     "test:browser": "vite build && playwright test",
     "typecheck": "tsc -p tsconfig.json",
     "test:coverage": "npm run build && c8 node --test \"test/*.test.js\"",
