@@ -6,7 +6,7 @@ import globals from 'globals';
 export default [
   {
     // Build output, and the private notes folder (Markdown only, never linted).
-    ignores: ['public/dist/**', 'data/**', 'dev_docs/**']
+    ignores: ['public/dist/**', 'data/**', 'dev_docs/**', 'test-results/**', 'playwright-report/**', 'coverage/**', 'reports/**', '.stryker-tmp/**']
   },
   js.configs.recommended,
   {
@@ -37,6 +37,14 @@ export default [
     ignores: ['src/logging.js'],
     rules: {
       'no-console': 'error'
+    }
+  },
+  {
+    // Playwright specs run under Node, but the callbacks they hand to
+    // page.evaluate() and addInitScript() run inside the page.
+    files: ['browser/**/*.js'],
+    languageOptions: {
+      globals: { ...globals.node, ...globals.browser }
     }
   },
   {

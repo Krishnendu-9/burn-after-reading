@@ -13,7 +13,13 @@
     "pretest": "npm run build",
     "test": "node --test \"test/*.test.js\"",
     "lint": "eslint .",
-    "keygen": "node scripts/keygen.js"
+    "keygen": "node scripts/keygen.js",
+    "prebench": "vite build",
+    "bench": "node scripts/bench.js",
+    "test:browser": "vite build && playwright test",
+    "typecheck": "tsc -p tsconfig.json",
+    "test:coverage": "npm run build && c8 node --test \"test/*.test.js\"",
+    "test:mutation": "vite build && stryker run"
   },
   "engines": {
     "node": ">=22.12"
@@ -27,12 +33,41 @@
     "express-rate-limit": "^8.7.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.0",
     "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.65.1",
+    "@stryker-mutator/core": "^10.1.1",
+    "@stryker-mutator/tap-runner": "^10.1.1",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/ejs": "^3.1.5",
+    "@types/express": "^5.0.6",
+    "@types/node": "^22.20.5",
+    "c8": "^12.0.0",
     "concurrently": "^10.0.6",
     "eslint": "^10.13.0",
     "globals": "^17.13.0",
     "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2",
     "vite": "^8.3.5"
+  },
+  "bin": {
+    "bar": "cli/bar.js"
+  },
+  "overrides": {
+    "test-exclude": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.9"
+    },
+    "@stryker-mutator/core": {
+      "minimatch": "^11.0.9"
+    },
+    "@stryker-mutator/tap-runner": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.9"
+    },
+    "typed-rest-client": {
+      "qs": "^6.17.0"
+    }
   }
 }
