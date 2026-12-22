@@ -1,0 +1,53 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "_comment": "Mutation testing: Stryker changes the code one small edit at a time and checks that some test fails. `npm run test:mutation`; the report lands in reports/mutation/. String literals are not mutated: most are user-facing messages, and the ones that matter (SQL, algorithm names) fail loudly when emptied anyway. tsconfig.json stays out of the sandbox: the tests never read it, and Stryker would otherwise parse it with the TypeScript JS API, which TypeScript 7 no longer ships.",
+  "testRunner": "tap",
+  "tap": {
+    "testFiles": [
+      "test/*.test.js"
+    ],
+    "nodeArgs": [
+      "--test-reporter=tap"
+    ]
+  },
+  "mutate": [
+    "src/**/*.js",
+    "!src/client/main.js"
+  ],
+  "coverageAnalysis": "perTest",
+  "mutator": {
+    "excludedMutations": [
+      "StringLiteral"
+    ]
+  },
+  "reporters": [
+    "clear-text",
+    "progress",
+    "html",
+    "json"
+  ],
+  "htmlReporter": {
+    "fileName": "reports/mutation/index.html"
+  },
+  "jsonReporter": {
+    "fileName": "reports/mutation/mutation.json"
+  },
+  "thresholds": {
+    "high": 85,
+    "low": 70,
+    "break": 70
+  },
+  "timeoutMS": 20000,
+  "tempDirName": ".stryker-tmp",
+  "ignorePatterns": [
+    "browser",
+    "playwright-report",
+    "test-results",
+    "coverage",
+    "reports",
+    "data",
+    "dev_docs",
+    ".claude",
+    "tsconfig.json"
+  ]
+}
