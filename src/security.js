@@ -20,16 +20,23 @@ function contentSecurityPolicy(nonce) {
     "frame-ancestors 'none'",
     "form-action 'self'",
     "object-src 'none'",
-    "base-uri 'none'"
+    "base-uri 'none'",
+    // DOM XSS guard: the browser refuses any string handed to innerHTML, eval
+    // and other script sinks. The pages only ever write textContent, so no
+    // policy is needed, and 'none' means none can be created.
+    "require-trusted-types-for 'script'",
+    "trusted-types 'none'"
   ].join('; ');
 }
 
 /**
- * Sets the response headers every page depends on. Mounted before the static
- * handler so bundled assets are covered too. The static handler's `setHeaders`
- * in app.js then swaps Cache-Control for a long-lived value, which is safe for
- * hashed filenames; serve-static would not do that by itself, since it only
- * sets the header when none is present.
+ * The headers every response carries. Mounted before the static handler, so
+ * bundled assets are covered; that handler then swaps in a long Cache-Control
+ * for their hashed filenames.
+ *
+ * @param {import('express').Request} req
+ * @param {import('express').Response} res
+ * @param {import('express').NextFunction} next
  */
 export function securityHeaders(req, res, next) {
   const nonce = crypto.randomBytes(16).toString('base64');

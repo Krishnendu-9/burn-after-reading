@@ -77,7 +77,7 @@ async function race(token) {
 
 test(`${WORKERS} threads racing the same link: exactly one wins`, async () => {
   const token = crypto.randomUUID();
-  db.createSecret({ token, payload: 'iv:tag:cipher', ttlHours: 1 });
+  db.createSecret({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1) });
 
   const results = await race(token);
 

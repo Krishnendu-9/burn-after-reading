@@ -439,3 +439,19 @@ test('the rate-limit page is not marked, so the key survives being turned away',
   assert.equal(response.status, 429, 'the reveal limiter should have answered');
   assert.equal(await endsReveal(response), false);
 });
+
+test('a page without a fragment rewrites nothing and claims no key in its URL', () => {
+  const rewrites = [];
+  const history = { state: null, replaceState: (...args) => rewrites.push(args) };
+  const stored = new Map();
+  const storage = {
+    getItem: (name) => stored.get(name) ?? null,
+    setItem: (name, value) => stored.set(name, value),
+    removeItem: (name) => stored.delete(name)
+  };
+  const location = { hash: '', pathname: '/s/no-fragment', search: '' };
+
+  assert.deepEqual(takeKey(location, history, storage), { key: null, inUrl: false });
+  assert.equal(releaseKey(location, history, storage), null);
+  assert.deepEqual(rewrites, []);
+});

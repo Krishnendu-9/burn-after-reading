@@ -1,7 +1,15 @@
 import crypto from 'node:crypto';
 
-const key = crypto.randomBytes(32).toString('hex');
+// `npm run keygen` prints a SECRET_KEY line; `npm run keygen -- --metrics`
+// prints a METRICS_TOKEN line instead.
+const forMetrics = process.argv.includes('--metrics');
+const value = crypto.randomBytes(32).toString('hex');
 
 console.log('\nAdd this line to your .env file:\n');
-console.log(`SECRET_KEY=${key}\n`);
-console.log('Changing this key permanently orphans every secret already in the database.\n');
+console.log(`${forMetrics ? 'METRICS_TOKEN' : 'SECRET_KEY'}=${value}\n`);
+console.log(
+  forMetrics
+    ? 'Your scraper sends it as "Authorization: Bearer <token>" to GET /metrics.\n'
+    : 'Changing this key without moving the old one to SECRET_KEY_PREVIOUS makes\n' +
+        'every secret already in the database unreadable.\n'
+);

@@ -3,8 +3,9 @@ import './src/load-env.js';
 import { createApp } from './src/app.js';
 import { purgeExpired, checkpointWal, closeDatabase } from './src/db.js';
 import { purgeRateLimits } from './src/rate-limit-store.js';
-import { envNumber, envString, envFlag, envTrustProxy } from './src/env.js';
+import { envNumber, envString, envFlag, envSecret, envTrustProxy } from './src/env.js';
 import { configureLogging, logEvent } from './src/logging.js';
+import { metrics } from './src/metrics.js';
 
 const PORT = envNumber('PORT', 3000);
 const BASE_URL = envString('BASE_URL', `http://localhost:${PORT}`).replace(/\/+$/, '');
@@ -12,12 +13,9 @@ const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 const SHUTDOWN_GRACE_MS = 10_000;
 
 /**
- * How many reverse-proxy hops to trust for `req.ip` and `req.secure`.
- *
- * Off by default, and it must stay off unless a proxy really is in front. With
- * it on and nothing between the app and the internet, a client can send its own
- * `X-Forwarded-For` header and every rate limit keys off that forged address —
- * rotate the value and the limits never trigger at all.
+ * Proxy hops to trust for `req.ip` and `req.secure`. Off unless a proxy really
+ * is in front: otherwise a client's own X-Forwarded-For becomes its address,
+ * and rotating it dodges every rate limit.
  */
 const trustProxy = envTrustProxy('TRUST_PROXY');
 
@@ -33,14 +31,17 @@ try {
     repoUrl: envString('REPO_URL'),
     authorName: envString('AUTHOR_NAME'),
     trustProxy,
-    logRequests: envFlag('LOG_REQUESTS', true)
+    logRequests: envFlag('LOG_REQUESTS', true),
+    metricsToken: envSecret('METRICS_TOKEN')
   });
 } catch (error) {
-  // The two things that realistically stop a first run, both with a fix the
-  // operator can act on immediately rather than a raw stack trace.
+  // What realistically stops a first run, each with a fix the operator can act
+  // on immediately rather than a raw stack trace.
   console.error(`\n  Cannot start burn-after-reading.\n  ${error.message}\n`);
 
-  if (/SECRET_KEY/i.test(error.message)) {
+  if (/METRICS_TOKEN/.test(error.message)) {
+    console.error('  Fix: run `npm run keygen -- --metrics`, or leave METRICS_TOKEN unset.\n');
+  } else if (/SECRET_KEY/i.test(error.message)) {
     console.error('  Fix: run `npm run keygen` and put the printed line in your .env file.\n');
   } else if (/manifest/i.test(error.message)) {
     console.error('  Fix: run `npm run build` to compile the CSS and JavaScript first.\n');
@@ -52,22 +53,18 @@ try {
 }
 
 /**
- * Deletes expired rows. Wrapped because this runs on a timer, and an exception
- * thrown from a timer callback is an uncaught exception — a failed sweep would
- * otherwise take the whole server down at some quiet hour. A missed sweep is
- * harmless: the burn query already refuses to return expired rows, so they are
- * unreadable either way and the next run clears them.
+ * The hourly sweep. Caught, because a throw from a timer would take the server
+ * down; a missed sweep is harmless, since expired rows are unreadable anyway.
  */
 function sweepExpired() {
   try {
     const removed = purgeExpired();
+    metrics.expired({}, removed);
     if (removed > 0) {
       logEvent('info', 'purge', { removed }, `[purge] removed ${removed} expired secret${removed === 1 ? '' : 's'}`);
     }
-    // Elapsed rate-limit windows are dead weight once their reset time passes.
     purgeRateLimits();
-    // Burned and purged secrets leave page images in the write-ahead log until
-    // it is reset; this empties it.
+    // Burned secrets leave page images in the write-ahead log until it is reset.
     checkpointWal();
   } catch (error) {
     logEvent('error', 'purge_failed', { message: error.message }, `[purge] sweep failed, will retry next hour — ${error.message}`);
@@ -126,11 +123,7 @@ function isPublicHttps(url) {
 
 let shuttingDown = false;
 
-/**
- * Stops accepting connections, lets in-flight requests finish, then closes
- * SQLite properly. Without this, a container restart is effectively a kill -9 on
- * the database and leaves the write-ahead log to be recovered on next boot.
- */
+/** Stops accepting connections, lets in-flight requests finish, closes SQLite. */
 function shutdown(reason, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -171,9 +164,8 @@ function shutdown(reason, exitCode = 0) {
 process.on('SIGTERM', () => shutdown('SIGTERM received'));
 process.on('SIGINT', () => shutdown('SIGINT received'));
 
-// Last resort. Node's default for both of these is to print and die immediately,
-// which skips the database close. Log the cause, shut down cleanly, exit non-zero
-// so the platform knows to restart us.
+// Node's default for these is to print and die, skipping the database close.
+// Log, shut down cleanly, and exit non-zero so the platform restarts us.
 process.on('unhandledRejection', (reason) => {
   const message = reason instanceof Error ? reason.message : String(reason);
   const stack = reason instanceof Error ? (reason.stack ?? null) : null;

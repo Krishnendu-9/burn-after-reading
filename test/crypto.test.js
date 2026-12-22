@@ -7,104 +7,133 @@ process.env.SECRET_KEY = KEY;
 
 const { encrypt, decrypt } = await import('../src/crypto.js');
 
-// Payloads are bound to the token of the row they are stored in.
+// Payloads are bound to the row they are stored in.
 const TOKEN = '3f0c6a1e-8b7d-4c2a-9e5f-1a2b3c4d5e6f';
 const OTHER_TOKEN = '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d';
+const ROW = {
+  token: TOKEN,
+  expiresAt: '2026-11-24 12:00:00',
+  requiresPassphrase: false,
+  clientEncrypted: true
+};
 
 test('round-trips a message unchanged', () => {
   const message = 'correct horse battery staple';
-  assert.equal(decrypt(encrypt(message, TOKEN), TOKEN), message);
+  assert.equal(decrypt(encrypt(message, ROW), ROW), message);
 });
 
 test('round-trips multi-line text and non-ASCII characters', () => {
   const message = 'line one\nline two\t🔥 café — ünïcode';
-  assert.equal(decrypt(encrypt(message, TOKEN), TOKEN), message);
+  assert.equal(decrypt(encrypt(message, ROW), ROW), message);
 });
 
 test('uses a fresh IV, so the same plaintext never produces the same ciphertext', () => {
-  const a = encrypt('same input', TOKEN);
-  const b = encrypt('same input', TOKEN);
+  const a = encrypt('same input', ROW);
+  const b = encrypt('same input', ROW);
 
   assert.notEqual(a, b);
-  assert.equal(decrypt(a, TOKEN), decrypt(b, TOKEN));
+  assert.equal(decrypt(a, ROW), decrypt(b, ROW));
 });
 
-test('stores payloads as iv:authTag:ciphertext', () => {
-  const parts = encrypt('anything', TOKEN).split(':');
+test('stores payloads as v2:iv:authTag:ciphertext', () => {
+  const parts = encrypt('anything', ROW).split(':');
 
-  assert.equal(parts.length, 3);
-  assert.equal(Buffer.from(parts[0], 'hex').length, 12); // 96-bit GCM nonce
-  assert.equal(Buffer.from(parts[1], 'hex').length, 16); // auth tag
+  assert.equal(parts.length, 4);
+  assert.equal(parts[0], 'v2');
+  assert.equal(Buffer.from(parts[1], 'hex').length, 12); // 96-bit GCM nonce
+  assert.equal(Buffer.from(parts[2], 'hex').length, 16); // auth tag
 });
 
 test('rejects a tampered ciphertext instead of returning altered plaintext', () => {
-  const [iv, tag, ciphertext] = encrypt('transfer $10', TOKEN).split(':');
+  const [version, iv, tag, ciphertext] = encrypt('transfer $10', ROW).split(':');
 
-  // Flip the final byte of the ciphertext.
   const bytes = Buffer.from(ciphertext, 'hex');
   bytes[bytes.length - 1] ^= 0xff;
 
-  assert.throws(() => decrypt(`${iv}:${tag}:${bytes.toString('hex')}`, TOKEN));
+  assert.throws(() => decrypt(`${version}:${iv}:${tag}:${bytes.toString('hex')}`, ROW));
 });
 
 test('rejects a forged auth tag', () => {
-  const [iv, , ciphertext] = encrypt('transfer $10', TOKEN).split(':');
+  const [version, iv, , ciphertext] = encrypt('transfer $10', ROW).split(':');
   const forged = crypto.randomBytes(16).toString('hex');
 
-  assert.throws(() => decrypt(`${iv}:${forged}:${ciphertext}`, TOKEN));
+  assert.throws(() => decrypt(`${version}:${iv}:${forged}:${ciphertext}`, ROW));
 });
 
 test('rejects a malformed payload', () => {
-  assert.throws(() => decrypt('not-a-payload', TOKEN), /Malformed payload/);
-  assert.throws(() => decrypt('only:two', TOKEN), /Malformed payload/);
+  assert.throws(() => decrypt('not-a-payload', ROW), /Malformed payload/);
+  assert.throws(() => decrypt('only:two', ROW), /Malformed payload/);
+  assert.throws(() => decrypt('v3:a:b:c', ROW), /Malformed payload/);
 });
 
-/* ------------------------------------------------------- token binding */
+/* --------------------------------------------------------- row binding */
 
-test('a payload only decrypts under the token it was written for', () => {
-  const payload = encrypt('bound to one row', TOKEN);
+test('a payload only decrypts in the row it was written for', () => {
+  const payload = encrypt('bound to one row', ROW);
 
-  assert.equal(decrypt(payload, TOKEN), 'bound to one row');
-  assert.throws(() => decrypt(payload, OTHER_TOKEN), /any configured key/);
+  assert.equal(decrypt(payload, ROW), 'bound to one row');
+  assert.throws(() => decrypt(payload, { ...ROW, token: OTHER_TOKEN }), /any configured key/);
 });
 
-test('encrypting or decrypting without a token is refused', () => {
-  const payload = encrypt('anything', TOKEN);
+test('changing any bound column makes the payload unreadable', () => {
+  const payload = encrypt('bound to its metadata', ROW);
+  const edits = {
+    'a later expiry': { expiresAt: '2026-12-01 12:00:00' },
+    'the passphrase flag set': { requiresPassphrase: true },
+    'the end-to-end flag cleared': { clientEncrypted: false }
+  };
+
+  for (const [label, edit] of Object.entries(edits)) {
+    assert.throws(() => decrypt(payload, { ...ROW, ...edit }), /any configured key/, label);
+  }
+});
+
+test('encrypting or decrypting without a complete binding is refused', () => {
+  const payload = encrypt('anything', ROW);
 
   assert.throws(() => encrypt('unbound'), /bound to a token/);
-  assert.throws(() => encrypt('unbound', ''), /bound to a token/);
+  assert.throws(() => encrypt('unbound', { ...ROW, token: '' }), /bound to a token/);
+  assert.throws(() => encrypt('unbound', { ...ROW, expiresAt: 'tomorrow' }), /expiry/);
+  assert.throws(() => encrypt('unbound', { ...ROW, clientEncrypted: 1 }), /flags/);
   assert.throws(() => decrypt(payload), /bound to a token/);
 });
 
-test('payloads from before token binding are rejected, deliberately', () => {
-  // The old format: the same iv:authTag:ciphertext encoding, no associated
-  // data. There is no fallback for it; see associatedData() in src/crypto.js.
+/** A version 1 payload: iv:tag:ciphertext, bound to the token alone. */
+function v1Payload(plaintext, aad) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(KEY, 'hex'), iv);
-  const ciphertext = Buffer.concat([cipher.update('written before binding', 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  const legacy = [iv, tag, ciphertext].map((b) => b.toString('hex')).join(':');
+  if (aad) cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  return [iv, cipher.getAuthTag(), ciphertext].map((b) => b.toString('hex')).join(':');
+}
 
-  // Proves the fixture is a real old-format payload under the current key, so
-  // the rejection below comes from the missing binding and nothing else.
-  const old = crypto.createDecipheriv('aes-256-gcm', Buffer.from(KEY, 'hex'), iv);
-  old.setAuthTag(tag);
-  assert.equal(
-    Buffer.concat([old.update(ciphertext), old.final()]).toString('utf8'),
-    'written before binding'
-  );
+test('version 1 payloads, bound to the token only, still read in their own row', () => {
+  // Secrets waiting when v2 is deployed must survive the deploy.
+  const legacy = v1Payload('written by v1', TOKEN);
 
-  assert.throws(() => decrypt(legacy, TOKEN), /any configured key/);
+  assert.equal(decrypt(legacy, ROW), 'written by v1');
+  assert.throws(() => decrypt(legacy, { ...ROW, token: OTHER_TOKEN }), /any configured key/);
+});
+
+test('a v2 payload cannot be downgraded to v1 by dropping its prefix', () => {
+  const stripped = encrypt('bound to everything', ROW).split(':').slice(1).join(':');
+
+  assert.throws(() => decrypt(stripped, ROW), /any configured key/);
+});
+
+test('payloads with no binding at all are rejected', () => {
+  // The format from before token binding: valid under the key, no associated data.
+  assert.throws(() => decrypt(v1Payload('written before binding', null), ROW), /any configured key/);
 });
 
 test('cannot decrypt with a different key', async () => {
-  const payload = encrypt('secret under key A', TOKEN);
+  const payload = encrypt('secret under key A', ROW);
 
   // A fresh module instance picks up the new key, since the old one is cached.
   process.env.SECRET_KEY = crypto.randomBytes(32).toString('hex');
   const other = await import(`../src/crypto.js?key=b`);
 
-  assert.throws(() => other.decrypt(payload, TOKEN), /any configured key/);
+  assert.throws(() => other.decrypt(payload, ROW), /any configured key/);
 });
 
 /* ------------------------------------------------------------ key rotation */
@@ -117,24 +146,24 @@ test('a rotated key still reads secrets written under the old one', async () => 
   process.env.SECRET_KEY = oldKey;
   delete process.env.SECRET_KEY_PREVIOUS;
   const before = await import('../src/crypto.js?rotate=before');
-  const payload = before.encrypt(message, TOKEN);
+  const payload = before.encrypt(message, ROW);
 
   // Rotate: new key becomes primary, old one is kept for reading only.
   process.env.SECRET_KEY = newKey;
   process.env.SECRET_KEY_PREVIOUS = oldKey;
   const after = await import('../src/crypto.js?rotate=after');
 
-  assert.equal(after.decrypt(payload, TOKEN), message, 'old secret should still be readable');
+  assert.equal(after.decrypt(payload, ROW), message, 'old secret should still be readable');
 
   // Anything written now uses the new key, so a process holding only the new key
   // can read it — which is what lets the old key be dropped later.
-  const fresh = after.encrypt('written after the rotation', TOKEN);
+  const fresh = after.encrypt('written after the rotation', ROW);
   process.env.SECRET_KEY = newKey;
   delete process.env.SECRET_KEY_PREVIOUS;
   const newOnly = await import('../src/crypto.js?rotate=newonly');
 
-  assert.equal(newOnly.decrypt(fresh, TOKEN), 'written after the rotation');
-  assert.throws(() => newOnly.decrypt(payload, TOKEN), /any configured key/);
+  assert.equal(newOnly.decrypt(fresh, ROW), 'written after the rotation');
+  assert.throws(() => newOnly.decrypt(payload, ROW), /any configured key/);
 });
 
 test('several previous keys can be listed at once', async () => {
@@ -144,13 +173,13 @@ test('several previous keys can be listed at once', async () => {
 
   process.env.SECRET_KEY = keyA;
   delete process.env.SECRET_KEY_PREVIOUS;
-  const underA = (await import('../src/crypto.js?multi=a')).encrypt('from key A', TOKEN);
+  const underA = (await import('../src/crypto.js?multi=a')).encrypt('from key A', ROW);
 
   process.env.SECRET_KEY = keyC;
   process.env.SECRET_KEY_PREVIOUS = `${keyB}, ${keyA}`;
   const multi = await import('../src/crypto.js?multi=c');
 
-  assert.equal(multi.decrypt(underA, TOKEN), 'from key A');
+  assert.equal(multi.decrypt(underA, ROW), 'from key A');
 });
 
 test('a malformed previous key is rejected loudly, naming which one', async () => {
@@ -158,7 +187,7 @@ test('a malformed previous key is rejected loudly, naming which one', async () =
   process.env.SECRET_KEY_PREVIOUS = 'not-a-valid-key';
   const broken = await import('../src/crypto.js?badprev=1');
 
-  assert.throws(() => broken.encrypt('anything', TOKEN), /SECRET_KEY_PREVIOUS\[0\]/);
+  assert.throws(() => broken.encrypt('anything', ROW), /SECRET_KEY_PREVIOUS\[0\]/);
 
   delete process.env.SECRET_KEY_PREVIOUS;
 });
@@ -173,7 +202,7 @@ test('a key with a stray character is rejected, not quietly truncated', async ()
     process.env.SECRET_KEY = bad;
     const broken = await import(`../src/crypto.js?stray=${index}`);
 
-    assert.throws(() => broken.encrypt('anything', TOKEN), (error) => {
+    assert.throws(() => broken.encrypt('anything', ROW), (error) => {
       assert.match(error.message, /64 hex characters/);
       assert.ok(!error.message.includes(bad.slice(0, 16)), 'the key is never echoed');
       return true;
@@ -197,12 +226,12 @@ test('the key can come from a file, as Docker and Kubernetes secrets provide it'
     const fromFile = await import('../src/crypto.js?keyfile=1');
 
     // Same key, so it reads what the variable-configured module wrote.
-    assert.equal(fromFile.decrypt(encrypt('via a file', TOKEN), TOKEN), 'via a file');
+    assert.equal(fromFile.decrypt(encrypt('via a file', ROW), ROW), 'via a file');
 
     // Both at once is ambiguous, and refused.
     process.env.SECRET_KEY = KEY;
     const both = await import('../src/crypto.js?keyfile=both');
-    assert.throws(() => both.encrypt('anything', TOKEN), /Set only one/);
+    assert.throws(() => both.encrypt('anything', ROW), /Set only one/);
   } finally {
     delete process.env.SECRET_KEY_FILE;
     process.env.SECRET_KEY = KEY;

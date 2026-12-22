@@ -2,19 +2,15 @@ import { rateLimit } from 'express-rate-limit';
 
 import { SqliteRateLimitStore } from './rate-limit-store.js';
 import { logEvent } from './logging.js';
+import { metrics } from './metrics.js';
 
-const WINDOW_MS = 15 * 60 * 1000;
+const FIFTEEN_MINUTES = 15 * 60 * 1000;
+const ONE_DAY = 24 * 60 * 60 * 1000;
 
 /**
- * Where express-rate-limit reports trouble: a misconfiguration it spots on the
- * first request (an X-Forwarded-For header with trust proxy off, trust proxy
- * set to `true`) or a store error. Its default writes to the console directly,
- * which put plain text into a LOG_FORMAT=json stream, so it goes through
- * logEvent like every other line.
- *
- * Its configuration warnings are logged by code and help link only. Some of
- * their messages quote the client's IP address, which this app never logs (see
- * src/logging.js); the code says everything the operator needs.
+ * Where express-rate-limit reports trouble, routed through logEvent so a
+ * LOG_FORMAT=json stream stays JSON. Configuration warnings are logged by code
+ * only: some of their messages quote the client's IP, which this app never logs.
  */
 function report(level, error, context) {
   if (error?.code?.startsWith('ERR_ERL_')) {
@@ -37,32 +33,26 @@ function report(level, error, context) {
   );
 }
 
-// Exported for the tests: express-rate-limit runs each check only on the first
-// request a limiter sees, so it can't reliably be provoked over HTTP.
+// Exported for the tests: express-rate-limit runs these checks only on the
+// first request a limiter sees, so they can't reliably be provoked over HTTP.
 export const rateLimitLogger = {
   warn: (error, context) => report('warn', error, context),
   error: (error, context) => report('error', error, context)
 };
 
-/**
- * Shared config. `standardHeaders` emits the RateLimit-* headers so a caller can
- * see its own budget; the legacy X-RateLimit-* set is redundant, so it is off.
- *
- * Counts live in SQLite rather than memory, so they survive a restart and stay
- * consistent if the app is ever run as more than one process.
- */
-function limiter({ name, limit, message }) {
+/** Counts live in SQLite, so they survive restarts and are shared by processes. */
+function limiter({ name, limit, message, windowMs = FIFTEEN_MINUTES }) {
   return rateLimit({
-    windowMs: WINDOW_MS,
+    windowMs,
     limit,
     standardHeaders: 'draft-7',
     legacyHeaders: false,
     store: new SqliteRateLimitStore(name),
     logger: rateLimitLogger,
     handler(req, res) {
-      // By path rather than per limiter, the same rule as the error handler in
-      // app.js: the global limiter also covers the JSON API, and an HTML page
-      // there left the compose form with nothing it could show.
+      metrics.rateLimited({ limiter: name });
+      // By path, the same rule as the error handler: the JSON API answers in
+      // JSON whichever limiter fired.
       if (req.originalUrl.startsWith('/api/')) {
         return res.status(429).json({ error: message });
       }
@@ -71,11 +61,7 @@ function limiter({ name, limit, message }) {
   });
 }
 
-/**
- * Creating secrets is the expensive path — every call writes a row that sticks
- * around until it is read or expires, so an unthrottled endpoint is a way to
- * fill the disk.
- */
+/** Every create writes a row that stays until it is read or expires. */
 export const createLimiter = limiter({
   name: 'create',
   limit: 20,
@@ -83,9 +69,19 @@ export const createLimiter = limiter({
 });
 
 /**
- * Tokens are UUID v4 (122 bits of entropy), so guessing one is not a realistic
- * attack. This exists to stop someone hammering the endpoint for its own sake.
+ * The 15-minute limit alone lets one address store 20 × 4 × 24 × 7 = 13,440
+ * week-long secrets, more than the whole storage ceiling, so a single client
+ * could lock everyone else out. A day's budget of 100 caps one address at 700
+ * live rows. Counted against the address, never stored with the secret.
  */
+export const createDailyLimiter = limiter({
+  name: 'create-daily',
+  limit: 100,
+  windowMs: ONE_DAY,
+  message: 'Too many secrets created from this address today. Try again tomorrow.'
+});
+
+/** Tokens carry 122 random bits, so this is about load, not guessing. */
 export const revealLimiter = limiter({
   name: 'reveal',
   limit: 60,

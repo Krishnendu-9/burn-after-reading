@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
  * the environment has to be set before the first import — hence the dynamic
  * import here rather than a static one at the top of each test file.
  */
-export async function bootTestApp() {
+export async function bootTestApp(options = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bar-test-'));
 
   process.env.DATABASE_PATH = path.join(dir, 'test.db');
@@ -27,7 +27,8 @@ export async function bootTestApp() {
 
   const server = createApp({
     baseUrl: 'http://127.0.0.1',
-    logRequests: false // keeps the test output readable
+    logRequests: false, // keeps the test output readable
+    ...options
   }).listen(0);
   await new Promise((resolve) => server.once('listening', resolve));
 
@@ -102,4 +103,24 @@ export function reveal(app, token, passphrase) {
 /** Pulls the ciphertext out of the secret page's data attribute. */
 export function ciphertextFrom(html) {
   return html.match(/data-ciphertext="([A-Za-z0-9_-]+)"/)?.[1] ?? null;
+}
+
+/**
+ * What an operator holding SECRET_KEY could unwrap from a row: the server
+ * layer removed, anything beneath it left as stored.
+ */
+export async function serverLayer(app, token) {
+  const { decrypt } = await import('../src/crypto.js');
+  const row = app.db.db
+    .prepare(
+      'SELECT payload, expires_at, requires_passphrase, client_encrypted FROM secrets WHERE token = ?'
+    )
+    .get(token);
+
+  return decrypt(row.payload, {
+    token,
+    expiresAt: row.expires_at,
+    requiresPassphrase: row.requires_passphrase === 1,
+    clientEncrypted: row.client_encrypted === 1
+  });
 }

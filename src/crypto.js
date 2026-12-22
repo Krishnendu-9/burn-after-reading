@@ -1,21 +1,20 @@
 import crypto from 'node:crypto';
-import { promisify } from 'node:util';
 
-import { envSecret } from './env.js';
-
-const scrypt = promisify(crypto.scrypt);
+import { envNumber, envSecret } from './env.js';
+import { limitConcurrency } from './concurrency.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH = 12; // 96-bit nonce, the recommended size for GCM
 const AUTH_TAG_LENGTH = 16;
 
-let cachedKeys = null;
-
-// Checked as text first: Buffer.from(…, 'hex') stops quietly at the first
-// non-hex character and drops a trailing odd one, so a 65-character value, or
-// one with a stray character at the end, used to pass as 32 bytes.
+// Checked as text: Buffer.from(…, 'hex') stops quietly at the first non-hex
+// character, so a key with a stray character would otherwise pass as 32 bytes.
 const HEX_KEY = /^[0-9a-f]{64}$/i;
 
+/**
+ * @param {string} raw
+ * @param {string} label
+ */
 function parseKey(raw, label) {
   const text = String(raw).trim();
 
@@ -28,20 +27,15 @@ function parseKey(raw, label) {
   return Buffer.from(text, 'hex');
 }
 
+/** @type {Buffer[] | null} */
+let cachedKeys = null;
+
 /**
- * Every key this process can decrypt with, newest first.
+ * Every key this process can decrypt with, newest first. Only SECRET_KEY
+ * encrypts; SECRET_KEY_PREVIOUS (comma-separated) is for reading secrets
+ * written before a rotation.
  *
- * `SECRET_KEY` is the only one used to encrypt. `SECRET_KEY_PREVIOUS` — a
- * comma-separated list — is accepted for decryption only, which is what makes
- * rotation possible: set the new key as SECRET_KEY, move the old one to
- * SECRET_KEY_PREVIOUS, and secrets written before the change stay readable
- * instead of being orphaned. Once everything older than the longest TTL has
- * expired, drop the previous key.
- *
- * Either can instead come from a file named by SECRET_KEY_FILE or
- * SECRET_KEY_PREVIOUS_FILE (see envSecret).
- *
- * Fails loudly at first use rather than silently encrypting with a bad key.
+ * @returns {Buffer[]}
  */
 function getKeys() {
   if (cachedKeys) return cachedKeys;
@@ -54,78 +48,103 @@ function getKeys() {
     );
   }
 
-  const keys = [parseKey(primary, 'SECRET_KEY')];
-
   const previous = (envSecret('SECRET_KEY_PREVIOUS') ?? '')
     .split(',')
     .map((part) => part.trim())
     .filter(Boolean);
 
-  previous.forEach((raw, index) => {
-    keys.push(parseKey(raw, `SECRET_KEY_PREVIOUS[${index}]`));
-  });
-
-  cachedKeys = keys;
+  cachedKeys = [
+    parseKey(primary, 'SECRET_KEY'),
+    ...previous.map((raw, index) => parseKey(raw, `SECRET_KEY_PREVIOUS[${index}]`))
+  ];
   return cachedKeys;
 }
 
-/** The key new secrets are encrypted with. */
-function getKey() {
-  return getKeys()[0];
+/** Throws now, with a fixable message, if the configured keys are unusable. */
+export function checkKeys() {
+  getKeys();
 }
 
+/* ----------------------------------------------------- binding to the row */
+
 /**
- * The token a payload belongs to, as GCM additional authenticated data.
- *
- * Without it, a payload is valid in any row. Someone who can write to the
- * database but does not hold SECRET_KEY could copy a secret's payload into a
- * row whose link they hold, reveal that link, and get the plaintext, while the
- * original row stays untouched and its recipient never learns. With the token
- * bound in, a moved payload fails the tag check like any other tampering.
- *
- * Payloads written before this binding have no associated data, so they fail
- * that check too. That break is deliberate and has no fallback: a decrypt that
- * also accepted unbound payloads would leave every one of them movable, and at
- * the time of the change no live secret was stored in the old form.
- *
- * Required rather than optional, so no caller can skip the binding by accident.
+ * @typedef {object} RowBinding  The row a payload is stored in.
+ * @property {string} token
+ * @property {string} expiresAt  UTC, "YYYY-MM-DD HH:MM:SS", exactly as stored
+ * @property {boolean} requiresPassphrase
+ * @property {boolean} clientEncrypted
  */
-function associatedData(token) {
+
+const PAYLOAD_VERSION = 'v2';
+const AAD_LABEL = 'burn-after-reading row v2';
+const SQLITE_TIME = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
+
+/**
+ * The row's columns as GCM associated data. Someone who can write to the
+ * database but has no SECRET_KEY cannot move a payload into a row whose link
+ * they hold, push its expiry out, or flip its flags: any of those fails the tag
+ * check and the secret reads as unreadable. `attempts` is left out on purpose —
+ * a writer can always restore its starting value of zero, so binding it would
+ * prove nothing.
+ *
+ * @param {RowBinding | undefined} binding
+ */
+function associatedData(binding) {
+  const { token, expiresAt, requiresPassphrase, clientEncrypted } = binding ?? /** @type {Partial<RowBinding>} */ ({});
+
   if (typeof token !== 'string' || token === '') {
     throw new Error('A payload must be bound to a token');
   }
-  return Buffer.from(token, 'utf8');
+  if (typeof expiresAt !== 'string' || !SQLITE_TIME.test(expiresAt)) {
+    throw new Error('A payload must be bound to its expiry');
+  }
+  if (typeof requiresPassphrase !== 'boolean' || typeof clientEncrypted !== 'boolean') {
+    throw new Error('A payload must be bound to its flags');
+  }
+
+  const fields = [AAD_LABEL, token, expiresAt, Number(requiresPassphrase), Number(clientEncrypted)];
+  return Buffer.from(fields.join('\n'), 'utf8');
 }
 
 /**
- * Encrypts plaintext with AES-256-GCM, bound to the token it is stored under.
- * @returns {string} "iv:authTag:ciphertext", all hex encoded.
+ * Version 1 payloads ("iv:tag:ciphertext", no prefix) were bound to the token
+ * alone. They are still read so that secrets already waiting survive a
+ * deploy; none are written. Safe to delete once the longest TTL (7 days) has
+ * passed since every instance ran v2. A v2 payload cannot be passed off as v1
+ * by stripping its prefix, because its tag covers different associated data.
  */
-export function encrypt(plaintext, token) {
-  const aad = associatedData(token);
-  const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, getKey(), iv, {
-    authTagLength: AUTH_TAG_LENGTH
-  });
-  cipher.setAAD(aad);
-
-  const ciphertext = Buffer.concat([
-    cipher.update(String(plaintext), 'utf8'),
-    cipher.final()
-  ]);
-
-  return [iv, cipher.getAuthTag(), ciphertext].map((b) => b.toString('hex')).join(':');
+/** @param {RowBinding | undefined} binding */
+function legacyAssociatedData(binding) {
+  if (typeof binding?.token !== 'string' || binding.token === '') {
+    throw new Error('A payload must be bound to a token');
+  }
+  return Buffer.from(binding.token, 'utf8');
 }
 
+/* ------------------------------------------------------- the server layer */
+
 /**
- * Reverses encrypt() using an explicit key.
  * @param {Buffer} key
- * @param {Buffer} [aad] Associated data the payload was sealed with, if any.
+ * @param {string} plaintext
+ * @param {Buffer | null} aad
+ * @returns {string[]} iv, tag and ciphertext, hex encoded
  */
-function decryptWith(key, iv, authTag, ciphertext, aad) {
-  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, {
-    authTagLength: AUTH_TAG_LENGTH
-  });
+function seal(key, plaintext, aad) {
+  const iv = crypto.randomBytes(IV_LENGTH);
+  const cipher = crypto.createCipheriv(ALGORITHM, key, iv, { authTagLength: AUTH_TAG_LENGTH });
+  if (aad) cipher.setAAD(aad);
+
+  const ciphertext = Buffer.concat([cipher.update(String(plaintext), 'utf8'), cipher.final()]);
+  return [iv, cipher.getAuthTag(), ciphertext].map((b) => b.toString('hex'));
+}
+
+/**
+ * @param {Buffer} key
+ * @param {Buffer[]} parts iv, tag and ciphertext
+ * @param {Buffer | null} aad
+ */
+function open(key, [iv, authTag, ciphertext], aad) {
+  const decipher = crypto.createDecipheriv(ALGORITHM, key, iv, { authTagLength: AUTH_TAG_LENGTH });
   if (aad) decipher.setAAD(aad);
   decipher.setAuthTag(authTag);
 
@@ -133,97 +152,118 @@ function decryptWith(key, iv, authTag, ciphertext, aad) {
 }
 
 /**
- * Reverses encrypt(). Throws if the payload was tampered with, was written for a
- * different token, or if none of the configured keys can read it.
- *
- * Each key is tried in turn. That is safe to do blindly because GCM authenticates
- * the ciphertext: a wrong key fails the tag check and throws, it never returns
- * plausible-looking rubbish. Normally the first key succeeds; the loop only does
- * real work during a rotation, for secrets written under the old key.
+ * Encrypts with SECRET_KEY, bound to the row it will be stored in.
+ * @param {string} plaintext
+ * @param {RowBinding} binding
+ * @returns {string} "v2:iv:authTag:ciphertext", hex encoded
  */
-export function decrypt(payload, token) {
-  // Before the loop, so a missing token is reported as itself rather than
-  // swallowed below as "no key could read it".
-  const aad = associatedData(token);
+export function encrypt(plaintext, binding) {
+  const aad = associatedData(binding);
+  return [PAYLOAD_VERSION, ...seal(getKeys()[0], plaintext, aad)].join(':');
+}
+
+/**
+ * Reverses encrypt(). Throws if the payload was tampered with, belongs to a
+ * different row, or no configured key reads it. Trying each key blindly is
+ * safe: a wrong key fails GCM's tag check rather than returning garbage.
+ *
+ * @param {string} payload
+ * @param {RowBinding} binding
+ */
+export function decrypt(payload, binding) {
   const parts = String(payload).split(':');
-  if (parts.length !== 3) {
+
+  let aad;
+  let fields;
+  if (parts.length === 4 && parts[0] === PAYLOAD_VERSION) {
+    aad = associatedData(binding);
+    fields = parts.slice(1);
+  } else if (parts.length === 3) {
+    aad = legacyAssociatedData(binding);
+    fields = parts;
+  } else {
     throw new Error('Malformed payload');
   }
 
-  const [iv, authTag, ciphertext] = parts.map((part) => Buffer.from(part, 'hex'));
-
+  const buffers = fields.map((part) => Buffer.from(part, 'hex'));
   for (const key of getKeys()) {
     try {
-      return decryptWith(key, iv, authTag, ciphertext, aad);
+      return open(key, buffers, aad);
     } catch {
-      // Wrong key for this payload — try the next one.
+      // Wrong key for this payload; try the next one.
     }
   }
 
   throw new Error('Could not decrypt payload with any configured key');
 }
 
-/* ------------------------------------------------ optional passphrase layer */
+/* --------------------------------------------- optional passphrase layer */
 
 const SALT_LENGTH = 16;
-// Deliberately slow. Roughly 100ms per attempt on ordinary hardware, which is
-// nothing for one honest reader and ruinous for anyone working through a word
-// list. N=16384, r=8 needs ~16MB, comfortably inside Node's default maxmem.
+// ~100 ms and ~16 MB per derivation: nothing for one reader, ruinous for a
+// word list.
 const SCRYPT_PARAMS = { N: 16_384, r: 8, p: 1 };
 
 /**
- * Async on purpose. scryptSync would hold the event loop for the full ~100ms,
- * so a burst of wrong-passphrase guesses spread across many addresses — each
- * one inside its own rate limit — would stall every other request on the
- * server. The async form runs on libuv's thread pool instead.
+ * How many scrypt derivations may run at once. They run on libuv's thread
+ * pool, which also serves every file read (express.static included); with all
+ * of its threads busy in scrypt, a burst of passphrase guesses stalls asset
+ * delivery for everyone. Capped one below the pool size, so a thread is always
+ * left for I/O. `npm run bench` measures the difference.
  */
-function deriveKey(passphrase, salt) {
-  return scrypt(String(passphrase).normalize('NFKC'), salt, 32, SCRYPT_PARAMS);
-}
+const POOL_SIZE = envNumber('UV_THREADPOOL_SIZE', 4);
+export const SCRYPT_CONCURRENCY = Math.max(
+  1,
+  Math.floor(envNumber('SCRYPT_CONCURRENCY', POOL_SIZE - 1))
+);
+
+const deriveKey = limitConcurrency(
+  SCRYPT_CONCURRENCY,
+  /**
+   * @param {string} passphrase
+   * @param {Buffer} salt
+   * @returns {Promise<Buffer>}
+   */
+  (passphrase, salt) =>
+    new Promise((resolve, reject) => {
+      crypto.scrypt(String(passphrase).normalize('NFKC'), salt, 32, SCRYPT_PARAMS, (error, key) =>
+        error ? reject(error) : resolve(key)
+      );
+    })
+);
+
+/** Derivations running and queued right now, for the metrics endpoint. */
+export const scryptLoad = () => deriveKey.load();
 
 /**
- * Adds a second encryption layer that only the reader's passphrase can remove.
+ * Seals the message under a key derived from the passphrase, then seals that
+ * with the server layer. Holding SECRET_KEY then yields only the inner
+ * ciphertext. The inner layer needs no binding of its own: it cannot be moved
+ * without the outer one.
  *
- * The message is sealed with a key derived from the passphrase, and *that* is
- * then sealed with the server key as usual. The practical difference is that the
- * operator can no longer read it: holding SECRET_KEY unwraps the outer layer and
- * yields nothing but the inner ciphertext.
- *
- * Only the outer layer carries the token. The inner one cannot be moved without
- * the outer, and is useless to anyone without the passphrase anyway.
- *
- * @returns {Promise<string>} A normal payload whose plaintext is "salt:iv:authTag:ciphertext".
+ * @param {string} plaintext
+ * @param {string} passphrase
+ * @param {RowBinding} binding
+ * @returns {Promise<string>} a server payload wrapping "salt:iv:authTag:ciphertext"
  */
-export async function encryptWithPassphrase(plaintext, passphrase, token) {
+export async function encryptWithPassphrase(plaintext, passphrase, binding) {
+  // Validated before the expensive part.
+  associatedData(binding);
+
   const salt = crypto.randomBytes(SALT_LENGTH);
   const key = await deriveKey(passphrase, salt);
+  const inner = [salt.toString('hex'), ...seal(key, plaintext, null)].join(':');
 
-  const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv(ALGORITHM, key, iv, {
-    authTagLength: AUTH_TAG_LENGTH
-  });
-
-  const ciphertext = Buffer.concat([
-    cipher.update(String(plaintext), 'utf8'),
-    cipher.final()
-  ]);
-
-  const inner = [salt, iv, cipher.getAuthTag(), ciphertext]
-    .map((b) => b.toString('hex'))
-    .join(':');
-
-  return encrypt(inner, token);
+  return encrypt(inner, binding);
 }
 
 /**
- * Removes the passphrase layer from what decrypt() returned for a
- * passphrase-protected payload. Rejects on the wrong passphrase — the GCM tag
- * makes that a definite answer rather than a guess, and the caller relies on the
- * rejection to decide *not* to destroy the secret.
+ * Removes the passphrase layer from what decrypt() returned. Rejects on a
+ * wrong passphrase, which the caller counts as a failed attempt; kept apart
+ * from decrypt() so the two failures can be told apart.
  *
- * Kept separate from the server layer so a caller can tell the two failures
- * apart: a wrong passphrase is the reader's mistake, a server-layer failure
- * never is.
+ * @param {string} inner
+ * @param {string} passphrase
  */
 export async function openPassphraseLayer(inner, passphrase) {
   const parts = String(inner).split(':');
@@ -231,7 +271,6 @@ export async function openPassphraseLayer(inner, passphrase) {
     throw new Error('Malformed passphrase payload');
   }
 
-  const [salt, iv, authTag, ciphertext] = parts.map((part) => Buffer.from(part, 'hex'));
-
-  return decryptWith(await deriveKey(passphrase, salt), iv, authTag, ciphertext);
+  const [salt, ...fields] = parts.map((part) => Buffer.from(part, 'hex'));
+  return open(await deriveKey(passphrase, salt), fields, null);
 }

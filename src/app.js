@@ -3,12 +3,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 
-import { createSecret, burnSecret, pingDatabase, UnreadableSecretError } from './db.js';
-import { encrypt, decrypt, encryptWithPassphrase, openPassphraseLayer } from './crypto.js';
+import {
+  createSecret,
+  burnSecret,
+  countAll,
+  expiryAfterHours,
+  pingDatabase,
+  UnreadableSecretError
+} from './db.js';
+import {
+  checkKeys,
+  encrypt,
+  decrypt,
+  encryptWithPassphrase,
+  openPassphraseLayer,
+  scryptLoad
+} from './crypto.js';
 import { assets } from './assets.js';
-import { createLimiter, revealLimiter, globalLimiter } from './limits.js';
+import { createLimiter, createDailyLimiter, revealLimiter, globalLimiter } from './limits.js';
 import { securityHeaders } from './security.js';
 import { requestLogger, logEvent, redactPath } from './logging.js';
+import { metrics, gauge, renderMetrics } from './metrics.js';
 import { envNumber } from './env.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -20,13 +35,13 @@ const DEFAULT_TTL_HOURS = 24;
 
 export const MIN_PASSPHRASE_LENGTH = 4;
 export const MAX_PASSPHRASE_LENGTH = 200;
+const MIN_METRICS_TOKEN_LENGTH = 32;
 
 /**
- * Bounds for a message the browser encrypted itself, sent as
- * base64url(iv ‖ ciphertext ‖ tag) — see src/client/e2e.js. The server cannot
- * measure the plaintext, so the ceiling is derived from MAX_SECRET_LENGTH
- * instead: one UTF-16 code unit is at most 3 bytes of UTF-8, plus the 12-byte
- * IV and 16-byte tag, then base64's 4/3 growth.
+ * Bounds for browser ciphertext, base64url(iv ‖ ciphertext ‖ tag). The server
+ * can't measure the plaintext, so the ceiling is derived from
+ * MAX_SECRET_LENGTH: at most 3 UTF-8 bytes per UTF-16 code unit, plus IV and
+ * tag, then base64's 4/3.
  */
 const E2E_OVERHEAD_BYTES = 12 + 16;
 export const MAX_CIPHERTEXT_LENGTH = Math.ceil(
@@ -35,33 +50,27 @@ export const MAX_CIPHERTEXT_LENGTH = Math.ceil(
 const MIN_CIPHERTEXT_LENGTH = Math.ceil(((E2E_OVERHEAD_BYTES + 1) * 4) / 3);
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 
-/**
- * Every token comes from crypto.randomUUID(): a lowercase UUID. Anything that
- * isn't one cannot name a secret, so it is turned away without a database
- * lookup. That gives nothing away, since no real link looks any different.
- */
+/** Tokens come from crypto.randomUUID(). Anything else is turned away unread. */
 const TOKEN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
- * Hard ceiling on stored rows. Rate limits cap a single address; they do nothing
- * about traffic spread across many. Without a ceiling the disk is the limit, and
- * SQLite failing on a full disk takes the whole app down rather than one request.
+ * Hard ceiling on stored rows. Rate limits cap one address; this caps a crowd,
+ * so the disk never fills and takes the whole app down with it.
  */
 const MAX_STORED_SECRETS = envNumber('MAX_SECRETS', 10_000);
 
-/** The JSON API answers in JSON, errors included; everything else is a page. */
 const wantsJson = (req) => req.originalUrl.startsWith('/api/');
 
+/** SQLite's "YYYY-MM-DD HH:MM:SS" is UTC with no zone; say so. */
+const isoUtc = (sqliteTime) => `${sqliteTime.replace(' ', 'T')}Z`;
+
 /**
- * Cheap CSRF guard for the two routes that change state. Browsers set
- * Sec-Fetch-Site on every request; anything but same-origin is another site
- * submitting on its visitors' behalf — burning a secret, or creating them to
- * spend its visitors' rate limits and fill the storage ceiling. Non-browser
- * clients omit the header entirely and are left alone.
+ * CSRF guard for the routes that change state. Browsers send Sec-Fetch-Site
+ * on every request; anything but same-origin is another site acting on its
+ * visitors' behalf. Non-browser clients send no header and are let through.
  *
- * The reveal answers with its own page, not the "destroyed" one: the secret
- * was not touched, and that page would also have told main.js to discard the
- * link's key.
+ * A refused reveal gets its own page, not "destroyed": the secret was not
+ * touched, and that page would tell main.js to discard the link's key.
  */
 function sameOriginOnly(req, res, next) {
   const fetchSite = req.get('sec-fetch-site');
@@ -83,33 +92,103 @@ function sameOriginOnly(req, res, next) {
 }
 
 /**
- * Builds the Express app. Kept separate from server.js so tests can mount it on
- * an ephemeral port without starting the background purge or claiming PORT.
+ * The burn, shared by the reveal page and the JSON API. See burnSecret() in
+ * db.js for how exactly one caller wins.
+ *
+ * @param {string} token a valid, lowercase token
+ * @param {string} passphrase trimmed; '' when none was sent
+ */
+async function openSecret(token, passphrase) {
+  const result = await burnSecret(token, (row) => {
+    // The server layer on its own first: failing here is never the reader's
+    // doing (a key changed without rotation, or the row was altered), so it
+    // must not cost a passphrase attempt.
+    let inner;
+    try {
+      inner = decrypt(row.payload, {
+        token,
+        expiresAt: row.expires_at,
+        requiresPassphrase: row.requires_passphrase === 1,
+        clientEncrypted: row.client_encrypted === 1
+      });
+    } catch (error) {
+      throw new UnreadableSecretError(error);
+    }
+
+    if (!row.requires_passphrase) return inner;
+    if (!passphrase) throw new Error('passphrase required');
+    // Creation refuses anything longer, so it is wrong; no scrypt spent on it.
+    if (passphrase.length > MAX_PASSPHRASE_LENGTH) throw new Error('passphrase too long');
+    return openPassphraseLayer(inner, passphrase);
+  });
+
+  switch (result.status) {
+    case 'ok':
+      metrics.revealed();
+      break;
+    case 'locked':
+      metrics.wrongPassphrase();
+      break;
+    case 'exhausted':
+      metrics.wrongPassphrase();
+      metrics.destroyed({ reason: 'attempts' });
+      break;
+    case 'unreadable':
+      metrics.unreadable();
+      // An operator problem, so it is logged loudly, but without the token.
+      logEvent(
+        'error',
+        'secret_unreadable',
+        {
+          hint:
+            'SECRET_KEY changed? Put the old key in SECRET_KEY_PREVIOUS. ' +
+            'Otherwise the row was altered.'
+        },
+        '[error] a secret could not be decrypted with any configured key — ' +
+          'SECRET_KEY changed? Put the old key in SECRET_KEY_PREVIOUS. ' +
+          'Otherwise the row was altered.'
+      );
+      break;
+  }
+
+  return result;
+}
+
+const readPassphrase = (body) =>
+  typeof body?.passphrase === 'string' ? body.passphrase.trim() : '';
+
+/**
+ * Builds the Express app. Kept apart from server.js so tests can mount it on
+ * an ephemeral port without the background sweep.
  *
  * @param {object} options
  * @param {string} options.baseUrl   Origin used to build shareable links.
  * @param {string|null} [options.repoUrl]
  * @param {string|null} [options.authorName] Credited in the footer when set.
  * @param {boolean|number|string} [options.trustProxy]
- *   How many proxy hops to trust for `req.ip` and `req.secure`. Defaults to
- *   `false`, meaning trust nothing. This must stay off unless a proxy really is
- *   in front: with it on, a direct client can put any address it likes in
- *   `X-Forwarded-For` and every rate limit keys off that forged value.
+ *   Proxy hops to trust for `req.ip` and `req.secure`. Must stay off unless a
+ *   proxy really is in front, or clients can forge X-Forwarded-For and dodge
+ *   every rate limit.
  * @param {boolean} [options.logRequests] One line per request, tokens redacted.
+ * @param {string|null} [options.metricsToken] Serves /metrics to this bearer token.
  */
 export function createApp({
   baseUrl,
   repoUrl = null,
   authorName = null,
   trustProxy = false,
-  logRequests = true
+  logRequests = true,
+  metricsToken = null
 }) {
-  // Fail fast on a missing or malformed SECRET_KEY rather than at the first POST.
-  encrypt('startup check', 'startup-check');
-  // Same idea for the compiled front end: without it every page render throws a
-  // confusing 500, so surface the real problem while the operator is still
-  // looking at the terminal.
+  // Fail at startup, with a fixable message, rather than on the first request.
+  checkKeys();
   assets();
+  if (metricsToken !== null && metricsToken.length < MIN_METRICS_TOKEN_LENGTH) {
+    throw new Error(
+      `METRICS_TOKEN must be at least ${MIN_METRICS_TOKEN_LENGTH} characters. ` +
+        'Generate one with: npm run keygen -- --metrics'
+    );
+  }
 
   const app = express();
 
@@ -127,10 +206,9 @@ export function createApp({
   app.use(
     '/dist',
     express.static(path.join(ROOT, 'public', 'dist'), {
-      // securityHeaders has already set Cache-Control: no-store, and
-      // serve-static only adds its own header when none is set, so a `maxAge`
-      // option was silently ignored and every page load fetched the fonts, CSS
-      // and JS again. Filenames carry a content hash, so a year is safe.
+      // securityHeaders already set no-store, and serve-static never replaces
+      // a header, so `maxAge` alone was ignored. Filenames carry a content
+      // hash, so a year is safe.
       setHeaders(res) {
         res.set('Cache-Control', 'public, max-age=31536000, immutable');
       }
@@ -138,17 +216,13 @@ export function createApp({
   );
 
   app.locals.assets = assets;
-  // Both optional. The GitHub links and the footer credit are hidden entirely
-  // when unset, so the app never ships a dead placeholder.
   app.locals.repoUrl = repoUrl;
   app.locals.authorName = authorName;
-  // Shared with the templates so the form's minlength/maxlength can't drift from
-  // what the API enforces.
+  // Shared with the templates so the form's limits can't drift from the API's.
   app.locals.passphraseLength = { min: MIN_PASSPHRASE_LENGTH, max: MAX_PASSPHRASE_LENGTH };
 
-  // Liveness probe for the host platform. Mounted above the rate limiter on
-  // purpose: platforms poll this every few seconds, which would otherwise eat the
-  // global budget and eventually get the app marked unhealthy by its own limiter.
+  // Above the rate limiter: platforms poll this every few seconds, and would
+  // otherwise get the app marked unhealthy by its own limiter.
   app.get('/healthz', (req, res) => {
     try {
       pingDatabase();
@@ -158,13 +232,12 @@ export function createApp({
     }
   });
 
-  // Static assets and the health probe are served above this line, so the budget
-  // is spent on real page and API traffic rather than on CSS and JS requests.
+  if (metricsToken !== null) mountMetrics(app, metricsToken);
+
   app.use(globalLimiter);
 
   /* ---------------------------------------------------------------- routes */
 
-  // Home: the compose form.
   app.get('/', (req, res) => {
     res.render('index', {
       maxLength: MAX_SECRET_LENGTH,
@@ -173,103 +246,145 @@ export function createApp({
     });
   });
 
-  // Create a secret. Returns the one-time URL as JSON.
-  //
-  // Two shapes are accepted. The web form sends `ciphertext`: the browser has
-  // already encrypted the message under a key that lives only in the link's
-  // #fragment, so the server stores something it cannot read. `message` is
-  // plaintext, for API clients and for browsers without WebCrypto (a non-HTTPS
-  // origin); the server encrypts that one itself, and so could read it.
-  app.post('/api/secrets', sameOriginOnly, createLimiter, async (req, res) => {
-    const body = req.body ?? {};
-    const ciphertext = typeof body.ciphertext === 'string' ? body.ciphertext : null;
-    const message = typeof body.message === 'string' ? body.message : '';
-    const passphrase = typeof body.passphrase === 'string' ? body.passphrase.trim() : '';
-    const ttlHours = TTL_CHOICES.includes(Number(body.ttlHours))
-      ? Number(body.ttlHours)
-      : DEFAULT_TTL_HOURS;
-    const tooLong = `Message is too long (max ${MAX_SECRET_LENGTH.toLocaleString()} characters).`;
+  // Create. `ciphertext` is what the web form and the CLI send: encrypted
+  // under a key that lives only in the link's #fragment. `message` is
+  // plaintext, for simple API clients and browsers without WebCrypto; the
+  // server encrypts that one itself, and so could read it.
+  app.post(
+    '/api/secrets',
+    sameOriginOnly,
+    createLimiter,
+    createDailyLimiter,
+    async (req, res) => {
+      const body = req.body ?? {};
+      const ciphertext = typeof body.ciphertext === 'string' ? body.ciphertext : null;
+      const message = typeof body.message === 'string' ? body.message : '';
+      const passphrase = readPassphrase(body);
+      const ttlHours = TTL_CHOICES.includes(Number(body.ttlHours))
+        ? Number(body.ttlHours)
+        : DEFAULT_TTL_HOURS;
+      const tooLong = `Message is too long (max ${MAX_SECRET_LENGTH.toLocaleString()} characters).`;
 
-    if (ciphertext !== null) {
-      if (ciphertext.length > MAX_CIPHERTEXT_LENGTH) {
-        return res.status(413).json({ error: tooLong });
+      if (ciphertext !== null) {
+        if (ciphertext.length > MAX_CIPHERTEXT_LENGTH) {
+          return res.status(413).json({ error: tooLong });
+        }
+        if (ciphertext.length < MIN_CIPHERTEXT_LENGTH || !BASE64URL.test(ciphertext)) {
+          return res.status(400).json({ error: 'The encrypted message is malformed.' });
+        }
+      } else {
+        if (!message.trim()) {
+          return res.status(400).json({ error: 'A message is required.' });
+        }
+        if (message.length > MAX_SECRET_LENGTH) {
+          return res.status(413).json({ error: tooLong });
+        }
       }
-      if (ciphertext.length < MIN_CIPHERTEXT_LENGTH || !BASE64URL.test(ciphertext)) {
-        return res.status(400).json({ error: 'The encrypted message is malformed.' });
+      if (passphrase && passphrase.length < MIN_PASSPHRASE_LENGTH) {
+        return res.status(400).json({
+          error: `A passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`
+        });
       }
-    } else {
-      if (!message.trim()) {
-        return res.status(400).json({ error: 'A message is required.' });
+      if (passphrase.length > MAX_PASSPHRASE_LENGTH) {
+        return res.status(400).json({ error: 'That passphrase is too long.' });
       }
-      if (message.length > MAX_SECRET_LENGTH) {
-        return res.status(413).json({ error: tooLong });
+
+      const clientEncrypted = ciphertext !== null;
+      const content = clientEncrypted ? ciphertext : message;
+
+      // Every column the reveal relies on is bound into the payload, so it only
+      // decrypts in this row, with this expiry and these flags.
+      const binding = {
+        token: crypto.randomUUID(),
+        expiresAt: expiryAfterHours(ttlHours),
+        requiresPassphrase: Boolean(passphrase),
+        clientEncrypted
+      };
+      const { token } = binding;
+      const payload = passphrase
+        ? await encryptWithPassphrase(content, passphrase, binding)
+        : encrypt(content, binding);
+
+      // The ceiling is checked inside the insert's transaction, so requests
+      // arriving together cannot all take the last free slot.
+      if (!createSecret({ ...binding, payload }, { maxRows: MAX_STORED_SECRETS })) {
+        metrics.storageFull();
+        return res.status(503).json({
+          error: 'Storage is full right now. Please try again shortly.'
+        });
       }
-    }
-    if (passphrase && passphrase.length < MIN_PASSPHRASE_LENGTH) {
-      return res.status(400).json({
-        error: `A passphrase must be at least ${MIN_PASSPHRASE_LENGTH} characters.`
+
+      metrics.created({ end_to_end: String(clientEncrypted), protected: String(Boolean(passphrase)) });
+
+      // No key in the URL: for an end-to-end secret the client appends "#<key>".
+      res.status(201).json({
+        token,
+        url: `${baseUrl}/s/${token}`,
+        expiresInHours: ttlHours,
+        protected: Boolean(passphrase),
+        endToEnd: clientEncrypted
       });
     }
-    if (passphrase.length > MAX_PASSPHRASE_LENGTH) {
-      return res.status(400).json({ error: 'That passphrase is too long.' });
+  );
+
+  // Reveal, for API clients such as the CLI. The same burn as the form below,
+  // answered in JSON. See docs/protocol.md.
+  app.post('/api/secrets/:token/reveal', sameOriginOnly, revealLimiter, async (req, res) => {
+    const token = String(req.params.token).toLowerCase();
+    if (!TOKEN.test(token)) {
+      return res.status(404).json({ status: 'gone', error: 'This secret does not exist.' });
     }
 
-    const clientEncrypted = ciphertext !== null;
-    const content = clientEncrypted ? ciphertext : message;
+    const result = await openSecret(token, readPassphrase(req.body));
 
-    const token = crypto.randomUUID();
-    // Bound to the token, so the payload only decrypts in this row.
-    const payload = passphrase
-      ? await encryptWithPassphrase(content, passphrase, token)
-      : encrypt(content, token);
-
-    // The storage ceiling is checked inside the insert's own transaction, so
-    // requests arriving together cannot all take the last free slot.
-    const stored = createSecret(
-      { token, payload, ttlHours, requiresPassphrase: Boolean(passphrase), clientEncrypted },
-      { maxRows: MAX_STORED_SECRETS }
-    );
-    if (!stored) {
-      return res.status(503).json({
-        error: 'Storage is full right now. Please try again shortly.'
-      });
+    switch (result.status) {
+      case 'ok':
+        return res.json({
+          status: 'ok',
+          endToEnd: result.clientEncrypted,
+          ...(result.clientEncrypted
+            ? { ciphertext: result.message }
+            : { message: result.message }),
+          createdAt: isoUtc(result.createdAt)
+        });
+      case 'locked':
+        return res.status(401).json({
+          status: 'locked',
+          error: 'The passphrase is missing or wrong.',
+          attemptsLeft: result.attemptsLeft
+        });
+      case 'exhausted':
+        return res.status(404).json({
+          status: 'exhausted',
+          error: 'Too many incorrect passphrases were entered, so this secret was destroyed.'
+        });
+      case 'unreadable':
+        return res.status(500).json({
+          status: 'unreadable',
+          error: 'The server can no longer decrypt this secret. It has not been used up.'
+        });
+      default:
+        return res.status(404).json({
+          status: 'gone',
+          error: 'This secret was already read, expired, or never existed.'
+        });
     }
-
-    // The URL carries no key. For an end-to-end secret the browser appends
-    // "#<key>" itself; the server never sees it.
-    res.status(201).json({
-      token,
-      url: `${baseUrl}/s/${token}`,
-      expiresInHours: ttlHours,
-      protected: Boolean(passphrase),
-      endToEnd: clientEncrypted
-    });
   });
 
-  // Step 1 of the reveal.
-  //
-  // Burning on GET meant link previews destroyed secrets before the recipient
-  // clicked — Slack, Teams, WhatsApp, iMessage and most mail scanners fetch URLs
-  // to build them, and chat is exactly where these links get sent.
-  //
-  // This handler deliberately never touches the database. Looking the token up
-  // would make a live link answer differently from a dead one, and anyone holding
-  // a link could then poll it to learn whether it had been read — silently, and
-  // without burning it. Every GET returns the same page, so watching one tells an
-  // observer nothing. Whether the secret still exists is only revealed by the
-  // POST that destroys it.
+  // Step 1 of the reveal in a browser. Burning on GET let link previews
+  // (Slack, Teams, mail scanners) destroy secrets before the recipient
+  // clicked. It never touches the database either: a live link must look
+  // exactly like a dead one, or anyone holding it could poll it to learn
+  // whether it had been read.
   app.get('/s/:token', revealLimiter, (req, res) => {
-    const token = req.params.token.toLowerCase();
+    const token = String(req.params.token).toLowerCase();
     if (!TOKEN.test(token)) {
       return res.status(404).render('destroyed');
     }
 
-    // One address per secret. Routes match /S/<token> and a trailing slash
-    // too, and the confirmation page files the #key under its own path for
-    // the page that ends the reveal to find. Arriving at a variant, the reveal
-    // posted to /s/<token> and looked under a different name, so the key was
-    // lost and the secret burned unread. Browsers carry the #fragment across
-    // a redirect.
+    // One address per secret: the page files the #key under its own path, and
+    // the reveal looks it up under /s/<token>. Browsers keep the fragment
+    // across a redirect.
     if (req.path !== `/s/${token}`) {
       return res.redirect(301, `/s/${token}`);
     }
@@ -277,118 +392,74 @@ export function createApp({
     res.render('reveal', { token, error: null });
   });
 
-  // Step 2: the burn. Preview bots never issue POSTs, so reaching here means a
-  // human chose to destroy the secret.
+  // Step 2: the burn. Preview bots never POST, so a person chose this.
   app.post('/s/:token', sameOriginOnly, revealLimiter, async (req, res) => {
-    const token = req.params.token.toLowerCase();
+    const token = String(req.params.token).toLowerCase();
     if (!TOKEN.test(token)) {
       return res.status(404).render('destroyed', { reason: null });
     }
 
-    const passphrase =
-      typeof req.body?.passphrase === 'string' ? req.body.passphrase.trim() : '';
+    const passphrase = readPassphrase(req.body);
+    const result = await openSecret(token, passphrase);
 
-    // Throwing means "do not destroy this" — a wrong passphrase costs an
-    // attempt, not the secret.
-    const result = await burnSecret(token, (row) => {
-      // The server layer first, on its own. Failing here is never the reader's
-      // doing — the key changed without rotation, or the row is damaged or holds
-      // a payload copied from another row — so it is reported as unreadable
-      // instead of being counted as a wrong guess.
-      // Counting it used to tell the reader to enter a passphrase that a secret
-      // without one could never accept, then destroy it after five tries.
-      let inner;
-      try {
-        inner = decrypt(row.payload, token);
-      } catch (error) {
-        throw new UnreadableSecretError(error);
+    switch (result.status) {
+      case 'ok':
+        // For an end-to-end secret `message` is still ciphertext; the page
+        // decrypts it with the key from the #fragment.
+        return res.render('secret', {
+          message: result.message,
+          createdAt: result.createdAt,
+          clientEncrypted: result.clientEncrypted
+        });
+      case 'locked': {
+        const left = result.attemptsLeft;
+        return res.status(401).render('reveal', {
+          token,
+          error: passphrase
+            ? `That passphrase was not correct. ${left} attempt${left === 1 ? '' : 's'} left before this secret is destroyed.`
+            : 'This secret is passphrase-protected. Enter the passphrase the sender gave you.'
+        });
       }
-
-      if (!row.requires_passphrase) return inner;
-      if (!passphrase) throw new Error('passphrase required');
-      // Creation refuses anything longer, so it cannot be right. Counted as a
-      // wrong guess without spending scrypt on up to a request body's worth.
-      if (passphrase.length > MAX_PASSPHRASE_LENGTH) throw new Error('passphrase too long');
-      return openPassphraseLayer(inner, passphrase);
-    });
-
-    if (result.status === 'missing') {
-      return res.status(404).render('destroyed', { reason: null });
+      case 'exhausted':
+        return res.status(404).render('destroyed', {
+          reason: 'Too many incorrect passphrases were entered, so this secret was destroyed.'
+        });
+      case 'unreadable':
+        // `refused`, not `destroyed`: the row is kept, so main.js must keep the
+        // link's key for when the server key is restored.
+        return res.status(500).render('refused', {
+          heading: 'This secret can’t be opened',
+          message:
+            'The server can no longer decrypt it, most likely because its encryption ' +
+            'key was changed. It hasn’t been used up — if the key is restored, the ' +
+            'same link will work. Otherwise, ask the sender for a new link.',
+          back: null
+        });
+      default:
+        return res.status(404).render('destroyed', { reason: null });
     }
-
-    if (result.status === 'unreadable') {
-      // An operator problem, so it is logged loudly — but without the token.
-      logEvent(
-        'error',
-        'secret_unreadable',
-        {
-          hint:
-            'SECRET_KEY changed? Put the old key in SECRET_KEY_PREVIOUS. ' +
-            'Otherwise the row was altered.'
-        },
-        '[error] a secret could not be decrypted with any configured key — ' +
-          'SECRET_KEY changed? Put the old key in SECRET_KEY_PREVIOUS. ' +
-          'Otherwise the row was altered.'
-      );
-      // `refused`, not `destroyed`: the row is kept, so main.js must keep the
-      // link's key for when the server key is restored.
-      return res.status(500).render('refused', {
-        heading: 'This secret can’t be opened',
-        message:
-          'The server can no longer decrypt it, most likely because its encryption ' +
-          'key was changed. It hasn’t been used up — if the key is restored, the ' +
-          'same link will work. Otherwise, ask the sender for a new link.',
-        back: null
-      });
-    }
-
-    if (result.status === 'exhausted') {
-      return res.status(404).render('destroyed', {
-        reason: 'Too many incorrect passphrases were entered, so this secret was destroyed.'
-      });
-    }
-
-    if (result.status === 'locked') {
-      const left = result.attemptsLeft;
-      return res.status(401).render('reveal', {
-        token,
-        error: passphrase
-          ? `That passphrase was not correct. ${left} attempt${left === 1 ? '' : 's'} left before this secret is destroyed.`
-          : 'This secret is passphrase-protected. Enter the passphrase the sender gave you.'
-      });
-    }
-
-    // For an end-to-end secret `message` is still ciphertext here. The page hands
-    // it to the browser, which decrypts it with the key from the #fragment.
-    res.render('secret', {
-      message: result.message,
-      createdAt: result.createdAt,
-      clientEncrypted: result.clientEncrypted
-    });
   });
 
   /* ----------------------------------------------------- errors & fallback */
 
   app.use((req, res) => {
+    if (wantsJson(req)) return res.status(404).json({ error: 'Not found.' });
     res.status(404).render('destroyed');
   });
 
-  // Error pages use `refused`, not `destroyed`: a request that failed here may
-  // well have left its secret in place, and the "destroyed" page would both say
-  // otherwise and tell main.js to discard the link's key.
+  // `refused`, not `destroyed`: a request that failed here may well have left
+  // its secret in place, and "destroyed" would tell main.js to drop the key.
   app.use((err, req, res, next) => {
     if (res.headersSent) return next(err);
 
     const status = Number(err.status ?? err.statusCode) || 500;
-    // The path of a reveal carries its token, which is as good as the secret.
+    // A reveal's path carries its token, which is as good as the secret.
     const logPath = redactPath(req.path);
 
     if (status < 500) {
-      // Malformed or oversized bodies land here. body-parser attaches the raw
-      // request body to the error, and V8's JSON parse messages quote the input
-      // too — which on this route is the plaintext secret. So nothing from the
-      // error is logged beyond its type: the whole point of the app is that the
-      // secret never gets written anywhere durable, and stdout is durable.
+      // Malformed or oversized bodies. body-parser attaches the raw body to the
+      // error and V8's JSON messages quote the input, which here is the
+      // plaintext, so only the error's type is logged.
       logEvent(
         'warn',
         'client_error',
@@ -408,10 +479,8 @@ export function createApp({
       });
     }
 
-    // Genuine server faults. Message and stack are safe to log — they come from
-    // our own code and from SQLite, never from the request body. Still logged
-    // field by field rather than as an object, so no attached property can ride
-    // along unnoticed.
+    // Our own faults. Message and stack come from our code and SQLite, never
+    // the request body; logged field by field so nothing else rides along.
     logEvent(
       'error',
       'server_error',
@@ -432,4 +501,26 @@ export function createApp({
   });
 
   return app;
+}
+
+/**
+ * GET /metrics for a scraper holding the token. Above the rate limiter so
+ * scrapes don't spend real visitors' budget; a token of 32+ characters can't
+ * be guessed through it anyway. Digests are compared, so the comparison takes
+ * the same time whatever the length of the guess.
+ */
+function mountMetrics(app, metricsToken) {
+  const digest = (text) => crypto.createHash('sha256').update(text).digest();
+  const expected = digest(`Bearer ${metricsToken}`);
+
+  gauge('bar_secrets_stored', 'Rows in the secrets table, expired ones included.', countAll);
+  gauge('bar_scrypt_running', 'Passphrase derivations running now.', () => scryptLoad().running);
+  gauge('bar_scrypt_waiting', 'Passphrase derivations queued for a thread.', () => scryptLoad().waiting);
+
+  app.get('/metrics', (req, res) => {
+    if (!crypto.timingSafeEqual(digest(req.get('authorization') ?? ''), expected)) {
+      return res.status(401).set('WWW-Authenticate', 'Bearer').json({ error: 'Unauthorized.' });
+    }
+    res.type('text/plain; version=0.0.4; charset=utf-8').send(renderMetrics());
+  });
 }

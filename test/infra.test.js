@@ -137,7 +137,11 @@ test('trust proxy accepts counts, booleans and named values', async () => {
     ['true', true],
     ['1', 1],
     ['2', 2],
-    ['loopback', 'loopback']
+    ['12', 12],
+    ['loopback', 'loopback'],
+    // Only a whole number is a hop count; anything else goes to Express as named.
+    ['1a', '1a'],
+    ['a1', 'a1']
   ];
 
   for (const [raw, expected] of cases) {
@@ -156,12 +160,15 @@ test('flags read false/0/no/off as off and anything else as on', async () => {
     assert.equal(envFlag('BAR_FLAG', true), false, `"${off}" should be off`);
   }
 
-  for (const on of ['true', '1', 'yes', 'anything']) {
+  // Whole words only: these merely contain an "off" word.
+  for (const on of ['true', '1', 'yes', 'anything', 'offline', 'turnoff']) {
     process.env.BAR_FLAG = on;
     assert.equal(envFlag('BAR_FLAG', false), true, `"${on}" should be on`);
   }
 
   delete process.env.BAR_FLAG;
+  assert.equal(envFlag('BAR_FLAG', false), false, 'unset falls back to off');
+  assert.equal(envFlag('BAR_FLAG', true), true, 'unset falls back to on');
 });
 
 /* ------------------------------------------------------------- log safety */
@@ -171,6 +178,13 @@ test('a secret URL is never written to the log in full', () => {
 
   assert.equal(redactPath(`/s/${token}`), '/s/:token');
   assert.ok(!redactPath(`/s/${token}`).includes(token));
+});
+
+test('a doubled slash or a bare /s is still treated as a reveal path', () => {
+  assert.equal(redactPath(`//s/${crypto.randomUUID()}`), '/s/:token');
+  assert.equal(redactPath('/s'), '/s/:token');
+  assert.equal(redactPath('/static/s/app.css'), '/static/s/app.css', 'only a leading /s counts');
+  assert.equal(redactPath('/settings'), '/settings', 'a word starting with s is not /s');
 });
 
 test('ordinary paths are logged as they are', () => {
@@ -249,7 +263,7 @@ test('secure_delete is switched on', () => {
 
 test('checkpointWal() empties the write-ahead log, where burned pages linger', async () => {
   const token = crypto.randomUUID();
-  db.createSecret({ token, payload: 'iv:tag:cipher', ttlHours: 1 });
+  db.createSecret({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1) });
   await db.burnSecret(token, (row) => row.payload);
 
   const wal = `${process.env.DATABASE_PATH}-wal`;
@@ -281,7 +295,7 @@ test('createSecret refuses past maxRows, after reclaiming expired rows', () => {
   expired.run('old-1');
   expired.run('old-2');
 
-  const row = (token) => ({ token, payload: 'iv:tag:cipher', ttlHours: 1 });
+  const row = (token) => ({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1) });
 
   // Full of dead rows: they are purged, and the insert goes through.
   assert.equal(db.createSecret(row('new-1'), { maxRows: 2 }), true);
@@ -292,6 +306,46 @@ test('createSecret refuses past maxRows, after reclaiming expired rows', () => {
   assert.equal(db.countLive('new-3'), 0);
 
   db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('a secret stored without flags is neither protected nor end-to-end', () => {
+  const token = crypto.randomUUID();
+  db.createSecret({ token, payload: 'iv:tag:cipher', expiresAt: db.expiryAfterHours(1) });
+
+  const row = db.db
+    .prepare('SELECT requires_passphrase, client_encrypted FROM secrets WHERE token = ?')
+    .get(token);
+  assert.deepEqual({ ...row }, { requires_passphrase: 0, client_encrypted: 0 });
+  db.db.prepare('DELETE FROM secrets WHERE token = ?').run(token);
+});
+
+test('in one process, concurrent burns of one row hand it to exactly one caller', async () => {
+  // race.test.js does this across threads; this runs the same contest where
+  // every caller shares one connection and the unseal really is async.
+  const token = crypto.randomUUID();
+  db.createSecret({ token, payload: 'the only copy', expiresAt: db.expiryAfterHours(1) });
+
+  const unseal = async (row) => {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    return row.payload;
+  };
+  const results = await Promise.all(Array.from({ length: 8 }, () => db.burnSecret(token, unseal)));
+
+  const winners = results.filter((r) => r.status === 'ok');
+  assert.equal(winners.length, 1);
+  assert.equal(winners[0].message, 'the only copy');
+  assert.deepEqual(
+    results.filter((r) => r.status !== 'ok').map((r) => r.status),
+    Array(7).fill('missing')
+  );
+});
+
+test('an unreadable secret keeps the reason it could not be opened', () => {
+  const reason = new Error('Could not decrypt payload with any configured key');
+  const error = new db.UnreadableSecretError(reason);
+
+  assert.equal(error.name, 'UnreadableSecretError');
+  assert.equal(error.cause, reason);
 });
 
 /* ------------------------------------------------- rate limiter's warnings */
@@ -318,8 +372,32 @@ test('rate-limit warnings go through logEvent, by code, with no client address',
   assert.equal(config.code, 'ERR_ERL_INVALID_IP_ADDRESS');
   assert.ok(!lines[0].includes('203.0.113.9'), 'the address must not be logged');
 
+  assert.equal(config.help, 'https://express-rate-limit.github.io/x/');
+
   assert.equal(store.event, 'rate_limit_error');
   assert.equal(store.message, 'database is locked');
+  assert.equal(store.context, 'error from store');
+});
+
+test('a rate-limit report without help, context or even an Error still logs sensibly', async () => {
+  const { configureLogging } = await import('../src/logging.js');
+  const { rateLimitLogger } = await import('../src/limits.js');
+
+  configureLogging({ format: 'json' });
+  const json = capture(() => {
+    rateLimitLogger.warn(Object.assign(new Error('x'), { code: 'ERR_ERL_SOMETHING' }));
+    rateLimitLogger.error(new Error('disk I/O error'));
+  }).map((line) => JSON.parse(line));
+  configureLogging({ format: 'text' });
+  const text = capture(() => {
+    rateLimitLogger.error(new Error('disk I/O error'));
+    rateLimitLogger.error(undefined);
+  });
+
+  assert.equal(json[0].help, null);
+  assert.equal(json[1].context, null);
+  assert.equal(text[0], '[rate-limit] error — disk I/O error');
+  assert.equal(text[1], '[rate-limit] error — undefined');
 });
 
 /* ---------------------------------------------------------- log format */

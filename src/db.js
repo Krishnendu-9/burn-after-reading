@@ -13,19 +13,15 @@ const DB_PATH = configuredPath
   ? path.resolve(ROOT, configuredPath)
   : path.join(ROOT, 'data', 'app.db');
 
-// Owner-only when this creates the folder. An existing one, such as a mounted
-// volume, keeps whatever permissions its owner gave it.
+// Owner-only when this creates the folder; a mounted volume keeps its own.
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true, mode: 0o700 });
 
 export const db = new Database(DB_PATH);
 
 /**
- * The file holds only ciphertext, but nobody else on the machine needs even
- * that. Done before WAL mode is switched on: SQLite creates the -wal and -shm
- * files with the main file's permissions, so all three end up owner-only. The
- * extra names cover a database first opened by an older version. Best effort:
- * it fails harmlessly when the process does not own the file, and Windows
- * ignores it.
+ * Owner-only files. Done before WAL is switched on, because SQLite creates
+ * -wal and -shm with the main file's mode. Best effort: it fails harmlessly on
+ * a file this process doesn't own, and Windows ignores it.
  */
 for (const suffix of ['', '-wal', '-shm']) {
   try {
@@ -36,25 +32,17 @@ for (const suffix of ['', '-wal', '-shm']) {
 }
 
 /**
- * Deleted content is overwritten with zeros rather than left in free pages. In
- * WAL mode the database file only changes at a checkpoint, so a burned row is
- * zeroed there at the next checkpoint, not instantly; until then the file can
- * still hold it, if a checkpoint ran between creation and burn. The write-ahead
- * log holds it until checkpointWal() resets the log, which frees the log's
- * blocks rather than overwriting them, and the filesystem below SQLite is out
- * of reach entirely; the README's known limitations cover all three. A
- * per-connection setting, so it is set on every open.
+ * Deleted rows are overwritten with zeros, at the next checkpoint in WAL mode.
+ * What this cannot reach (the log until it is reset, the filesystem beneath)
+ * is in the README's known limitations. Per connection, so set on every open.
  */
 db.pragma('secure_delete = ON');
 
 /**
- * WAL keeps reads from blocking the write that burns a secret.
- *
- * Switching a brand-new file to WAL needs every other connection out of the way,
- * and SQLite answers SQLITE_BUSY at once instead of waiting out the busy timeout.
- * That only happens when several processes open a new database together, such
- * as cluster mode on first boot, so retry briefly rather than crash the worker.
- * Once the file is in WAL mode it stays there, and this succeeds first time.
+ * WAL keeps reads from blocking the write that burns a secret. Switching a
+ * brand-new file to WAL fails with SQLITE_BUSY at once, without waiting, if
+ * another process is opening it too (cluster mode on first boot), so retry
+ * briefly instead of crashing.
  */
 function enableWal() {
   const deadline = Date.now() + 5_000;
@@ -66,7 +54,8 @@ function enableWal() {
       return;
     } catch (error) {
       if (error.code !== 'SQLITE_BUSY' || Date.now() >= deadline) throw error;
-      Atomics.wait(pause, 0, 0, 25); // a synchronous 25 ms pause; this runs once, at startup
+      // A synchronous 25 ms pause: this runs once, at startup, before any request.
+      Atomics.wait(pause, 0, 0, 25);
     }
   }
 }
@@ -76,23 +65,16 @@ enableWal();
 const addedColumns = {
   requires_passphrase: 'INTEGER NOT NULL DEFAULT 0',
   attempts: 'INTEGER NOT NULL DEFAULT 0',
-  // 1 when the browser encrypted the message before sending it, so the stored
-  // payload wraps ciphertext the server holds no key for.
+  // 1 when the payload wraps browser ciphertext the server holds no key for.
   client_encrypted: 'INTEGER NOT NULL DEFAULT 0'
 };
 
 /**
- * Creates the table and adds any columns an older database lacks.
- *
- * One immediate transaction, for the same reason as the store's increment():
- * the migration reads the columns and then alters the table, and two processes
- * opening a new file together could both see a column missing, so the second
- * ALTER failed with "duplicate column name" (SQLITE_ERROR) and that process
- * crashed at startup. Taking the write lock first makes the second process wait,
- * then find the columns already there.
+ * Creates the table and adds columns an older database lacks. One immediate
+ * transaction: two processes opening a new file together could otherwise both
+ * see a column missing, and the second ALTER would crash its process.
  */
 const migrate = db.transaction(() => {
-  // `token` needs no index of its own: UNIQUE already creates one.
   db.exec(`
     CREATE TABLE IF NOT EXISTS secrets (
       id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,18 +86,15 @@ const migrate = db.transaction(() => {
 
     CREATE INDEX IF NOT EXISTS idx_secrets_expires_at ON secrets (expires_at);
 
-    -- Older databases carry a second, redundant index on token.
+    -- Redundant with the UNIQUE constraint's own index.
     DROP INDEX IF EXISTS idx_secrets_token;
   `);
 
-  // Additive migrations for databases created before these columns existed.
-  // SQLite has no "ADD COLUMN IF NOT EXISTS", so check what is already there.
-  const existingColumns = new Set(
-    db.prepare('PRAGMA table_info(secrets)').all().map((column) => column.name)
-  );
+  const columns = /** @type {{ name: string }[]} */ (db.prepare('PRAGMA table_info(secrets)').all());
+  const existing = new Set(columns.map((column) => column.name));
 
   for (const [name, definition] of Object.entries(addedColumns)) {
-    if (!existingColumns.has(name)) {
+    if (!existing.has(name)) {
       db.exec(`ALTER TABLE secrets ADD COLUMN ${name} ${definition}`);
     }
   }
@@ -126,91 +105,118 @@ migrate.immediate();
 /**
  * Wrong passphrases allowed before the secret is destroyed.
  *
- * It bounds online guessing per secret, however many addresses the guesses
- * come from. Rate limits are per address, so on their own they would let a
- * guesser spread across many addresses keep going for the whole TTL, up to a
- * week, and a short passphrase would not survive that.
+ * Rate limits are per address, so without this a guesser spread across many
+ * addresses could keep going for the whole TTL. A missing passphrase counts
+ * too, since every 401 confirms the secret is still unread.
  *
- * It also bounds probing. A wrong passphrase answers 401 where a missing secret
- * answers 404, so every attempt confirms the secret is still unread. A request
- * with no passphrase at all counts as wrong for the same reason; otherwise that
- * check would be free and unlimited.
- *
- * The cost is a denial of service that only exists because of this limit. For an
- * unprotected secret nothing changes, since anyone holding the link can already
- * destroy it by reading it. For a protected one it is new: someone who has the
- * link but not the passphrase could not otherwise touch the secret, and with the
- * limit five POSTs destroy it. That is accepted on purpose. The passphrase is
- * there so that an intercepted link does not disclose the secret, and the limit
- * is what keeps that true; the price is that interception can still end in
- * destruction. Destruction is visible, because the recipient finds the secret
- * already gone, and recoverable, because the sender can send a new link over a
- * better channel. Unbounded guessing would instead end in disclosure, which
- * nothing undoes.
+ * The cost, accepted on purpose: someone who has the link but not the
+ * passphrase can destroy the secret with five requests. Destruction is visible
+ * and a new link fixes it; unbounded guessing ends in disclosure, which nothing
+ * undoes.
  */
 export const MAX_PASSPHRASE_ATTEMPTS = 5;
 
+/**
+ * @typedef {object} SecretRow
+ * @property {string} payload
+ * @property {string} created_at  UTC, "YYYY-MM-DD HH:MM:SS"
+ * @property {string} expires_at  UTC, "YYYY-MM-DD HH:MM:SS"
+ * @property {number} requires_passphrase  0 or 1
+ * @property {number} client_encrypted     0 or 1
+ * @property {number} attempts
+ */
+
+/**
+ * @template {unknown[]} P
+ * @template [R=unknown]
+ * @typedef {import('better-sqlite3').Statement<P, R>} Statement
+ */
+
 const statements = {
+  /** @type {Statement<[{ token: string, payload: string, expiresAt: string, requiresPassphrase: number, clientEncrypted: number }]>} */
   insert: db.prepare(`
     INSERT INTO secrets (token, payload, expires_at, requires_passphrase, client_encrypted)
-    VALUES (@token, @payload, datetime('now', @ttl), @requiresPassphrase, @clientEncrypted)
+    VALUES (@token, @payload, @expiresAt, @requiresPassphrase, @clientEncrypted)
   `),
+  /** @type {Statement<[string], SecretRow>} */
   selectForBurn: db.prepare(`
-    SELECT payload, created_at, requires_passphrase, client_encrypted, attempts
+    SELECT payload, created_at, expires_at, requires_passphrase, client_encrypted, attempts
     FROM secrets
     WHERE token = ? AND expires_at > datetime('now')
   `),
+  /** @type {Statement<[string]>} */
   consume: db.prepare(`
     DELETE FROM secrets
     WHERE token = ? AND expires_at > datetime('now')
   `),
+  /** @type {Statement<[string]>} */
   deleteByToken: db.prepare('DELETE FROM secrets WHERE token = ?'),
+  /** @type {Statement<[string]>} */
   bumpAttempts: db.prepare('UPDATE secrets SET attempts = attempts + 1 WHERE token = ?'),
+  /** @type {Statement<[]>} */
   purgeExpired: db.prepare(`DELETE FROM secrets WHERE expires_at <= datetime('now')`),
+  /** @type {Statement<[string], { n: number }>} */
   countLive: db.prepare(`
     SELECT COUNT(*) AS n
     FROM secrets
     WHERE token = ? AND expires_at > datetime('now')
   `),
+  /** @type {Statement<[], { ok: number }>} */
   ping: db.prepare('SELECT 1 AS ok'),
+  /** @type {Statement<[], { n: number }>} */
   countAll: db.prepare('SELECT COUNT(*) AS n FROM secrets')
 };
 
 /**
- * Inserts a row unless the table already holds `maxRows`.
- *
- * Count and insert share one immediate transaction. Checked apart, every
- * request in flight could see the last free slot, and since a passphrase
- * secret spends ~100 ms in scrypt between the two, a burst of them overshot
- * the ceiling by however many arrived together.
+ * Count and insert in one immediate transaction. Checked apart, every request
+ * in flight could see the last free slot, and a passphrase secret spends
+ * ~100 ms in scrypt before it gets here.
  */
-const insertWithinCeiling = db.transaction((row, maxRows) => {
-  if (countAll() >= maxRows) {
-    // Reclaim dead rows before refusing: the ceiling is about live storage,
-    // and a sweep is cheap next to turning a legitimate request away.
-    purgeExpired();
-    if (countAll() >= maxRows) return false;
-  }
+const insertWithinCeiling = db.transaction(
+  /**
+   * @param {{ token: string, payload: string, expiresAt: string, requiresPassphrase: number, clientEncrypted: number }} row
+   * @param {number} maxRows
+   */
+  (row, maxRows) => {
+    if (countAll() >= maxRows) {
+      // The ceiling is about live storage: reclaim dead rows before refusing.
+      purgeExpired();
+      if (countAll() >= maxRows) return false;
+    }
 
-  statements.insert.run(row);
-  return true;
-});
+    statements.insert.run(row);
+    return true;
+  }
+);
+
+/**
+ * A moment `hours` from now in SQLite's own "YYYY-MM-DD HH:MM:SS" UTC form,
+ * so it compares correctly against datetime('now'). Computed here rather than
+ * by SQLite because the exact stored value is bound into the payload's
+ * associated data, which has to be known before the row is written.
+ *
+ * @param {number} hours
+ * @param {number} [now]
+ */
+export function expiryAfterHours(hours, now = Date.now()) {
+  return new Date(now + hours * 3_600_000).toISOString().slice(0, 19).replace('T', ' ');
+}
 
 /**
  * Store an encrypted payload under a token.
- * @param {{ token: string, payload: string, ttlHours: number,
+ * @param {{ token: string, payload: string, expiresAt: string,
  *           requiresPassphrase?: boolean, clientEncrypted?: boolean }} secret
  * @param {{ maxRows?: number }} [limits] refuse rather than grow past this
  * @returns {boolean} false when storage was full and nothing was written.
  */
 export function createSecret(
-  { token, payload, ttlHours, requiresPassphrase = false, clientEncrypted = false },
+  { token, payload, expiresAt, requiresPassphrase = false, clientEncrypted = false },
   { maxRows = Infinity } = {}
 ) {
   const row = {
     token,
     payload,
-    ttl: `+${ttlHours} hours`,
+    expiresAt,
     requiresPassphrase: requiresPassphrase ? 1 : 0,
     clientEncrypted: clientEncrypted ? 1 : 0
   };
@@ -219,34 +225,45 @@ export function createSecret(
 }
 
 /**
- * Counts one wrong passphrase, destroying the secret on the last allowed one.
- *
- * Read-then-write, so it runs as an immediate transaction: the write lock is
- * taken before the read, and two wrong guesses arriving together are counted as
- * two rather than both reading the same count and both writing count+1.
+ * @typedef {{ status: 'ok', message: string, createdAt: string, clientEncrypted: boolean }
+ *   | { status: 'missing' }
+ *   | { status: 'unreadable' }
+ *   | { status: 'exhausted' }
+ *   | { status: 'locked', attemptsLeft: number }} BurnResult
  */
-const recordFailedAttempt = db.transaction((token) => {
-  const row = statements.selectForBurn.get(token);
-  if (!row) return { status: 'missing' };
-
-  const used = row.attempts + 1;
-
-  if (used >= MAX_PASSPHRASE_ATTEMPTS) {
-    statements.deleteByToken.run(token);
-    return { status: 'exhausted' };
-  }
-
-  statements.bumpAttempts.run(token);
-  return { status: 'locked', attemptsLeft: MAX_PASSPHRASE_ATTEMPTS - used };
-});
 
 /**
- * Thrown by an `unseal` callback when the server itself can't open a row — its
- * key has changed without rotation, or the stored payload is damaged. That is
- * never the reader's fault, so it must not cost a passphrase attempt, and the
- * row is kept: restoring the key (SECRET_KEY_PREVIOUS) makes it readable again.
+ * Counts one wrong passphrase, destroying the secret on the last allowed one.
+ * Immediate, so two wrong guesses arriving together are counted as two.
+ */
+const recordFailedAttempt = db.transaction(
+  /**
+   * @param {string} token
+   * @returns {BurnResult}
+   */
+  (token) => {
+    const row = statements.selectForBurn.get(token);
+    if (!row) return { status: 'missing' };
+
+    const used = row.attempts + 1;
+
+    if (used >= MAX_PASSPHRASE_ATTEMPTS) {
+      statements.deleteByToken.run(token);
+      return { status: 'exhausted' };
+    }
+
+    statements.bumpAttempts.run(token);
+    return { status: 'locked', attemptsLeft: MAX_PASSPHRASE_ATTEMPTS - used };
+  }
+);
+
+/**
+ * Thrown by an `unseal` callback when the server itself can't open a row: its
+ * key changed without rotation, or the row was altered. Never the reader's
+ * fault, so it costs no attempt and the row is kept.
  */
 export class UnreadableSecretError extends Error {
+  /** @param {unknown} cause */
   constructor(cause) {
     super('The server could not decrypt this secret', { cause });
     this.name = 'UnreadableSecretError';
@@ -254,30 +271,21 @@ export class UnreadableSecretError extends Error {
 }
 
 /**
- * Fetch, unseal and destroy a secret, handing the plaintext to exactly one caller.
+ * Fetch, unseal and destroy a secret, handing the plaintext to exactly one
+ * caller. The whole guarantee of the app lives here.
  *
- * The whole guarantee of this app lives in this function. Any number of callers
- * may read the row and unseal it at the same moment — unsealing is async, since
- * scrypt runs on the thread pool, so a lock cannot be held across it. What
- * decides the winner is the DELETE afterwards: SQLite executes it atomically, so
- * it removes the row for exactly one caller. Only that caller is given the
- * message; every other one sees `missing`, as if it had arrived after the burn.
+ * Unsealing is async (scrypt runs on the thread pool), so no lock can be held
+ * across it, and several callers may unseal the same row at once. The DELETE
+ * afterwards decides: SQLite removes the row for exactly one of them, and only
+ * that one gets the message. Returning the message because the SELECT found a
+ * row would hand it to every concurrent reader; test/race.test.js catches that.
  *
- * The naive version — return the message because the SELECT found a row —
- * hands the same secret to every concurrent reader. The race test catches that.
- *
- * `unseal` decides the outcome. If it throws — a wrong passphrase — the row is
- * kept and the attempt counted, so a typo does not destroy the secret. If it
- * throws UnreadableSecretError, the row is kept and nothing is counted. Only a
- * successful unseal deletes.
+ * If `unseal` throws, the row is kept and the attempt counted, unless it threw
+ * UnreadableSecretError, which counts nothing.
  *
  * @param {string} token
- * @param {(row: { payload: string, requires_passphrase: number }) => string | Promise<string>} unseal
- * @returns {Promise<{ status: 'ok', message: string, createdAt: string, clientEncrypted: boolean }
- *          | { status: 'missing' }
- *          | { status: 'unreadable' }
- *          | { status: 'exhausted' }
- *          | { status: 'locked', attemptsLeft: number }>}
+ * @param {(row: SecretRow) => string | Promise<string>} unseal
+ * @returns {Promise<BurnResult>}
  */
 export async function burnSecret(token, unseal) {
   const row = statements.selectForBurn.get(token);
@@ -304,20 +312,18 @@ export async function burnSecret(token, unseal) {
 }
 
 /**
- * Count live rows for a token. Not used by any route — deliberately, since an
- * existence check reachable over HTTP is exactly the leak the two-step reveal
- * avoids. It exists so tests can assert what is actually on disk.
+ * Live rows for a token. For tests only: an existence check reachable over
+ * HTTP is exactly the leak the two-step reveal avoids.
+ *
+ * @param {string} token
  */
 export function countLive(token) {
-  return statements.countLive.get(token).n;
+  return statements.countLive.get(token)?.n ?? 0;
 }
 
-/**
- * Total rows on disk, expired ones included. Used to enforce the storage
- * ceiling — rate limits are per address, so they cap one abuser, not a crowd.
- */
+/** Total rows on disk, expired ones included: what the storage ceiling counts. */
 export function countAll() {
-  return statements.countAll.get().n;
+  return statements.countAll.get()?.n ?? 0;
 }
 
 /** Drop rows nobody will ever be able to read again. */
@@ -325,30 +331,22 @@ export function purgeExpired() {
   return statements.purgeExpired.run().changes;
 }
 
-/**
- * Cheap round trip proving the database file is still open and answering.
- * Throws if it is not, which is what the health endpoint reports on.
- */
+/** Throws if the database no longer answers; the health endpoint reports on it. */
 export function pingDatabase() {
-  return statements.ping.get().ok === 1;
+  statements.ping.get();
 }
 
 /**
- * Folds the write-ahead log into the main file and truncates the log to zero
- * bytes. Until then the log holds page images from before each burn, so
- * secure_delete alone would leave a burned secret's ciphertext in the -wal
- * file. Called by the hourly sweep and on shutdown. A checkpoint that finds
- * readers in the way does what it can without failing; the next run finishes.
+ * Folds the write-ahead log into the main file and truncates it, so burned
+ * pages don't linger in the -wal file. Run by the hourly sweep and on
+ * shutdown. With readers in the way it does what it can; the next run
+ * finishes.
  */
 export function checkpointWal() {
   db.pragma('wal_checkpoint(TRUNCATE)');
 }
 
-/**
- * Closes the database cleanly on shutdown. The checkpoint also means a
- * container restart doesn't leave `-wal` and `-shm` files behind for the next
- * boot to recover.
- */
+/** Closes cleanly on shutdown, so a restart leaves no -wal to recover. */
 export function closeDatabase() {
   if (!db.open) return;
   try {

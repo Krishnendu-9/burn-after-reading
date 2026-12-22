@@ -6,7 +6,8 @@ import {
   createSecret,
   createEncryptedSecret,
   reveal,
-  ciphertextFrom
+  ciphertextFrom,
+  serverLayer
 } from './helpers.js';
 
 let app;
@@ -172,7 +173,22 @@ test('a cross-site POST cannot burn a secret, and is not told it did', async () 
     // The secret is untouched, so the "self-destructed" page would be a lie.
     assert.match(html, /turned away/);
     assert.doesNotMatch(html, /self-destructed/);
+    assert.ok(html.includes(`href="/s/${body.token}"`), 'it offers the way back to the secret');
   }
+
+  // A link typed in upper case still leads back to its one canonical address.
+  const shouted = await fetch(app.url(`/s/${body.token.toUpperCase()}`), {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'cross-site' }
+  });
+  assert.ok((await shouted.text()).includes(`href="/s/${body.token}"`));
+
+  // Something that is not a token gets no link to follow.
+  const junk = await fetch(app.url('/s/not-a-token'), {
+    method: 'POST',
+    headers: { 'Sec-Fetch-Site': 'cross-site' }
+  });
+  assert.doesNotMatch(await junk.text(), /Back to the secret/);
 
   // Survived the forged requests.
   const legitimate = await reveal(app, body.token);
@@ -358,8 +374,7 @@ test('the server alone cannot read a passphrase-protected secret', async () => {
   const { body } = await createSecret(app, message, { passphrase: 'a-good-passphrase' });
 
   // Unwrap the outer layer exactly as the operator could, holding SECRET_KEY.
-  const row = app.db.db.prepare('SELECT payload FROM secrets WHERE token = ?').get(body.token);
-  const unwrapped = serverCrypto.decrypt(row.payload, body.token);
+  const unwrapped = await serverLayer(app, body.token);
 
   assert.ok(!unwrapped.includes(message), 'the plaintext must not survive the outer unwrap');
   assert.match(unwrapped, /^[0-9a-f]+:[0-9a-f]+:[0-9a-f]+:[0-9a-f]+$/);
@@ -407,8 +422,7 @@ test('the server key alone yields only the browser ciphertext', async () => {
   const { body, ciphertext } = await createEncryptedSecret(app, message);
 
   // Exactly what an operator holding SECRET_KEY could recover from the row.
-  const row = app.db.db.prepare('SELECT payload FROM secrets WHERE token = ?').get(body.token);
-  const unwrapped = serverCrypto.decrypt(row.payload, body.token);
+  const unwrapped = await serverLayer(app, body.token);
 
   assert.equal(unwrapped, ciphertext);
   assert.ok(!unwrapped.includes(message));
@@ -451,8 +465,7 @@ test('the stand-in helpers.js sends opens the passphrase layer; the passphrase i
   assert.notEqual(standIn, passphrase);
   assert.match(standIn, /^[A-Za-z0-9_-]{43}$/);
 
-  const row = app.db.db.prepare('SELECT payload FROM secrets WHERE token = ?').get(body.token);
-  const inner = serverCrypto.decrypt(row.payload, body.token);
+  const inner = await serverLayer(app, body.token);
 
   await assert.rejects(serverCrypto.openPassphraseLayer(inner, passphrase));
   await serverCrypto.openPassphraseLayer(inner, standIn);
@@ -667,6 +680,29 @@ test('a payload copied into another row does not decrypt there', async () => {
   assert.match(await genuine.text(), new RegExp(message));
 });
 
+test('pushing a secret’s expiry out, or flipping its flags, makes it unreadable', async () => {
+  // Someone with write access to the database but no SECRET_KEY. Before these
+  // columns were bound into the payload, a later expires_at kept an unread
+  // secret alive past the expiry its sender chose.
+  const edits = [
+    "expires_at = datetime(expires_at, '+30 days')",
+    'requires_passphrase = 1',
+    'client_encrypted = 1'
+  ];
+
+  for (const edit of edits) {
+    const { body } = await createSecret(app, `tamper: ${edit}`);
+    app.db.db.prepare(`UPDATE secrets SET ${edit} WHERE token = ?`).run(body.token);
+
+    let response;
+    await captureErrors(async () => {
+      response = await reveal(app, body.token, 'any');
+    });
+    assert.equal(response.status, 500, edit);
+    assert.ok(!(await response.text()).includes('tamper:'), `${edit}: nothing served`);
+  }
+});
+
 /* ----------------------------------------------------------- created time */
 
 test('the secret page carries its creation time as unambiguous UTC', async () => {
@@ -693,7 +729,16 @@ test('secret pages are marked no-store and carry a CSP', async () => {
   const response = await reveal(app, body.token);
 
   assert.match(response.headers.get('cache-control'), /no-store/);
-  assert.match(response.headers.get('content-security-policy'), /default-src 'self'/);
+  const csp = response.headers.get('content-security-policy');
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /require-trusted-types-for 'script'/);
+  assert.match(csp, /trusted-types 'none'/);
+  assert.match(csp, /frame-ancestors 'none'/);
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal(response.headers.get('cross-origin-resource-policy'), 'same-origin');
+  assert.match(response.headers.get('permissions-policy'), /camera=\(\)/);
   assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
 });
 
@@ -880,4 +925,22 @@ test('requests arriving together cannot overshoot the storage ceiling', async ()
   assert.equal(app.db.countAll(), 40);
 
   app.db.db.prepare('DELETE FROM secrets').run();
+});
+
+test('a passphrase of exactly the maximum length opens its secret', async () => {
+  const longest = 'p'.repeat(200);
+  const { status, body } = await createSecret(app, 'at the limit', { passphrase: longest });
+  assert.equal(status, 201);
+
+  const response = await reveal(app, body.token, longest);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /at the limit/);
+});
+
+test('the last attempt is announced in the singular', async () => {
+  const { body } = await createSecret(app, 'count-down', { passphrase: 'the-real-one' });
+
+  for (let i = 0; i < 3; i += 1) await reveal(app, body.token, 'wrong');
+  const html = await (await reveal(app, body.token, 'wrong')).text();
+  assert.match(html, /1 attempt left before/);
 });
