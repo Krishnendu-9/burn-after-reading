@@ -12,6 +12,10 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    # @types/node follows the Node major the project runs on (22), not the latest.
+    ignore:
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
     groups:
       # Build and test tooling moves often and never ships; one PR for all of it.
       dev-tooling:
@@ -39,3 +43,9 @@ updates:
       day: monday
     cooldown:
       default-days: 7
+    # The build stages must stay on the same Node major as the distroless
+    # runtime (nodejs22). Moving to a new major is done by hand, for all three
+    # stages at once, and only to an LTS release.
+    ignore:
+      - dependency-name: node
+        update-types: ['version-update:semver-major']
