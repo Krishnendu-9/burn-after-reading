@@ -1,7 +1,11 @@
 name: CI
 
 on:
+  # Pushes to main, and pull requests from any branch. Without the branch
+  # filter, every pull request from a branch in this repo (Dependabot's
+  # included) ran twice: once for the push, once for the pull request.
   push:
+    branches: [main]
   pull_request:
   # New advisories are published whether or not anyone pushes. A weekly run
   # surfaces them on a quiet repo instead of on the next unrelated PR.
@@ -22,13 +26,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
-      # Let both versions finish, so a failure on one shows whether the other passes.
+      # Let every version finish, so a failure on one shows whether the others pass.
       fail-fast: false
       matrix:
         # 22: what the Dockerfile ships and the floor package.json declares.
-        # 24: the current LTS. better-sqlite3 is a native module (N-API since
-        #     v13), so a Node major is still the change most likely to break it.
-        node: [22, 24]
+        # 24 and 26: the newer LTS lines. better-sqlite3 is a native module
+        #     (N-API since v13), so a Node major is still the change most
+        #     likely to break it.
+        node: [22, 24, 26]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
