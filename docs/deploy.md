@@ -52,6 +52,21 @@ the same position as the operator in the README's threat model, now held by a
 second party. End-to-end ciphertext still passes through it unreadable, but a
 modified page wouldn't be. For a demo that's fine; for real secrets, prefer A.
 
+## As a public demo
+
+If strangers will try it (a link on a CV, say), add these to `.env` before
+starting:
+
+```bash
+DEMO_MODE=1          # a banner on every page; every secret expires within the hour
+MAX_SECRETS=1000     # a smaller ceiling: a demo never needs ten thousand rows
+REPO_URL=https://github.com/Krishnendu-9/burn-after-reading   # the banner's "run your own" link
+```
+
+Demo mode changes nothing about the encryption or the burn. It only makes
+sure nobody mistakes the demo for a service to rely on, and that what they
+leave behind is gone within the hour.
+
 ## After either
 
 - `curl -fsS https://$DOMAIN/healthz` answers `{"status":"ok",…}`.

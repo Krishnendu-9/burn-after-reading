@@ -8,6 +8,17 @@
   only link to the page the visitor is already on, and would compete with the
   form's own primary button.
 -->
+<% if (locals.demoMode) { %>
+<%# DEMO_MODE: a public instance anyone can use, so every page says what it is. %>
+<p
+  data-demo-banner
+  class="border-b border-amber-300/60 bg-amber-50 px-4 py-2 text-center text-xs leading-relaxed text-amber-900 dark:border-amber-500/20 dark:bg-amber-950 dark:text-amber-100"
+>
+  <strong class="font-semibold">Public demo.</strong>
+  Secrets expire within an hour. Please don't send real credentials through
+  it<% if (repoUrl) { %>; <a href="<%= repoUrl %>" target="_blank" rel="noopener noreferrer" class="font-medium underline underline-offset-2">run your own</a> instead<% } %>.
+</p>
+<% } %>
 <div
   data-nav
   class="sticky top-0 z-50 border-b border-neutral-200/70 bg-white/70 backdrop-blur-xl transition-shadow duration-300 dark:border-white/10 dark:bg-neutral-950/60 data-scrolled:shadow-lg data-scrolled:shadow-neutral-900/5 dark:data-scrolled:shadow-black/40"

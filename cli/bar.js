@@ -109,10 +109,19 @@ async function send(options, file) {
   if (status !== 201) throw new CliError(body.error ?? `the server answered ${status}`);
 
   process.stdout.write(`${body.url}#${key}\n`);
+  // What the server granted, which a demo server caps below what was asked.
+  const granted = Number(body.expiresInHours) || ttlHours;
   say(
-    `One-time link; unread, it expires after ${options.ttl}.` +
+    `One-time link; unread, it expires after ${hoursLabel(granted)}.` +
+      (granted < ttlHours ? ` (The server allows no more than that; you asked for ${options.ttl}.)` : '') +
       (body.protected ? ' Send the passphrase over a different channel.' : '')
   );
+}
+
+/** @param {number} hours */
+function hoursLabel(hours) {
+  if (hours % 24 === 0) return hours === 24 ? '1 day' : `${hours / 24} days`;
+  return hours === 1 ? '1 hour' : `${hours} hours`;
 }
 
 function readFile(file) {

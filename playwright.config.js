@@ -8,6 +8,9 @@ const browsers = [
   { name: 'webkit', device: devices['Desktop Safari'], port: 3103 }
 ];
 
+// Also named in browser/a11y.spec.js.
+const DEMO_PORT = 3104;
+
 export default defineConfig({
   testDir: 'browser',
   fullyParallel: false,
@@ -22,9 +25,14 @@ export default defineConfig({
     name,
     use: { ...device, baseURL: `http://localhost:${port}` }
   })),
-  webServer: browsers.map(({ port }) => ({
+  webServer: [
+    ...browsers.map(({ port }) => ({ port, env: {} })),
+    // A public-demo instance, for the accessibility check of its banner.
+    { port: DEMO_PORT, env: { DEMO_MODE: '1' } }
+  ].map(({ port, env }) => ({
     command: `node browser/serve.js ${port}`,
     url: `http://localhost:${port}/healthz`,
+    env: { ...process.env, ...env },
     reuseExistingServer: false,
     stdout: 'ignore',
     stderr: 'pipe'

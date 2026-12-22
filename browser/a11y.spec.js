@@ -42,6 +42,13 @@ for (const colorScheme of ['light', 'dark']) {
       await expectAccessible(page, 'result panel');
     });
 
+    test('the public-demo banner', async ({ page }) => {
+      // The DEMO_MODE=1 server playwright.config.js starts on this port.
+      await page.goto('http://localhost:3104/');
+      await expect(page.locator('[data-demo-banner]')).toBeVisible();
+      await expectAccessible(page, 'compose form with the demo banner');
+    });
+
     test('the confirmation, wrong-passphrase, secret and destroyed pages', async ({ page, browser }) => {
       const link = await createSecret(page, { passphrase: 'a11y passphrase' });
       // axe needs a page from an explicit context, not browser.newPage().

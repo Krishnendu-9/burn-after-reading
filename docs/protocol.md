@@ -73,7 +73,7 @@ than the server's own (including `null`) is refused the same way.
 | --- | --- | --- |
 | `ciphertext` | string | base64url, as above. The server can't read it. |
 | `message` | string | Instead of `ciphertext`: plaintext the server encrypts itself, and so **could** read. |
-| `ttlHours` | `1` · `24` · `168` | Optional; anything else means 24. |
+| `ttlHours` | `1` · `24` · `168` | Optional; anything else means 24. A server in demo mode grants `1` whatever is asked. |
 | `passphrase` | string | Optional. The stand-in for `ciphertext`, the passphrase itself for `message`. |
 
 `201` →
@@ -83,9 +83,11 @@ than the server's own (including `null`) is refused the same way.
   "protected": false, "endToEnd": true }
 ```
 
-The client appends `#<key>` to `url` itself. Errors are `{ "error": "…" }`, with
-`400` (malformed), `413` (too long), `429` (rate limited: 20 per 15 minutes and
-100 per day per address) or `503` (storage full).
+The client appends `#<key>` to `url` itself, and should report the expiry from
+`expiresInHours`, which is what was granted. Errors are `{ "error": "…" }`, with
+`400` (malformed), `403` (from another site, as above), `413` (too long), `429`
+(rate limited: 20 per 15 minutes and 100 per day per address) or `503`
+(storage full).
 
 ### Reveal: `POST /api/secrets/<token>/reveal`
 

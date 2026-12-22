@@ -32,6 +32,7 @@ const ROOT = path.join(__dirname, '..');
 export const MAX_SECRET_LENGTH = 10_000;
 export const TTL_CHOICES = [1, 24, 168]; // hours: 1 hour, 1 day, 1 week
 const DEFAULT_TTL_HOURS = 24;
+const DEMO_TTL_HOURS = 1;
 
 export const MIN_PASSPHRASE_LENGTH = 4;
 export const MAX_PASSPHRASE_LENGTH = 200;
@@ -226,6 +227,8 @@ const readPassphrase = (body) =>
  *   every rate limit.
  * @param {boolean} [options.logRequests] One line per request, tokens redacted.
  * @param {string|null} [options.metricsToken] Serves /metrics to this bearer token.
+ * @param {boolean} [options.demoMode] A public demo: every page says not to use
+ *   it for real secrets, and every secret expires within the hour.
  */
 export function createApp({
   baseUrl,
@@ -233,7 +236,8 @@ export function createApp({
   authorName = null,
   trustProxy = false,
   logRequests = true,
-  metricsToken = null
+  metricsToken = null,
+  demoMode = false
 }) {
   // Fail at startup, with a fixable message, rather than on the first request.
   checkKeys();
@@ -275,6 +279,12 @@ export function createApp({
   app.locals.authorName = authorName;
   // Shared with the templates so the form's limits can't drift from the API's.
   app.locals.passphraseLength = { min: MIN_PASSPHRASE_LENGTH, max: MAX_PASSPHRASE_LENGTH };
+  app.locals.demoMode = demoMode;
+
+  // A demo keeps nothing for long: one hour, whatever a client asks for. The
+  // response's expiresInHours says what was granted.
+  const ttlChoices = demoMode ? [DEMO_TTL_HOURS] : TTL_CHOICES;
+  const defaultTtlHours = demoMode ? DEMO_TTL_HOURS : DEFAULT_TTL_HOURS;
 
   // Above the rate limiter: platforms poll this every few seconds, and would
   // otherwise get the app marked unhealthy by its own limiter.
@@ -298,8 +308,8 @@ export function createApp({
   app.get('/', (req, res) => {
     res.render('index', {
       maxLength: MAX_SECRET_LENGTH,
-      ttlChoices: TTL_CHOICES,
-      defaultTtlHours: DEFAULT_TTL_HOURS
+      ttlChoices,
+      defaultTtlHours
     });
   });
 
@@ -317,9 +327,9 @@ export function createApp({
       const ciphertext = typeof body.ciphertext === 'string' ? body.ciphertext : null;
       const message = typeof body.message === 'string' ? body.message : '';
       const passphrase = readPassphrase(body);
-      const ttlHours = TTL_CHOICES.includes(Number(body.ttlHours))
+      const ttlHours = ttlChoices.includes(Number(body.ttlHours))
         ? Number(body.ttlHours)
-        : DEFAULT_TTL_HOURS;
+        : defaultTtlHours;
       const tooLong = `Message is too long (max ${MAX_SECRET_LENGTH.toLocaleString()} characters).`;
 
       if (ciphertext !== null) {

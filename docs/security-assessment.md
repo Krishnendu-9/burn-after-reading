@@ -48,6 +48,7 @@ Last reviewed 2026-12-19.
 
 | Attack | Defence | Evidence |
 | --- | --- | --- |
+| **Leave real secrets on a public demo** | `DEMO_MODE` puts a warning on every page and caps every secret at one hour, whatever a client asks for. | `demo.test.js`: *every kind of page says it is a public demo* · *a longer expiry asked for through the API is capped at one hour…* |
 | **Fill the disk** | A 10,000-row ceiling, checked in the insert's own transaction; 20 creates per 15 minutes and 100 per day per address. | `burn.test.js`: *requests arriving together cannot overshoot the storage ceiling* · `api.test.js`: *one address cannot exceed its daily budget of creates* |
 | **Stall the server with passphrase guesses** | scrypt runs off the event loop and is capped one below the thread-pool size, so I/O always has a thread ([ADR 0006](adr/0006-cap-scrypt-below-the-thread-pool.md)). | `concurrency.test.js` · `npm run bench` |
 | **Make scrypt chew a huge passphrase** | Anything longer than the creation limit counts as a wrong guess before any scrypt work. | `burn.test.js`: *a passphrase longer than any that can be set counts as a wrong guess* |

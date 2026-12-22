@@ -32,7 +32,8 @@ try {
     authorName: envString('AUTHOR_NAME'),
     trustProxy,
     logRequests: envFlag('LOG_REQUESTS', true),
-    metricsToken: envSecret('METRICS_TOKEN')
+    metricsToken: envSecret('METRICS_TOKEN'),
+    demoMode: envFlag('DEMO_MODE', false)
   });
 } catch (error) {
   // What realistically stops a first run, each with a fix the operator can act
@@ -79,8 +80,8 @@ const server = app.listen(PORT, () => {
   logEvent(
     'info',
     'listening',
-    { url: BASE_URL, port: PORT, trustProxy, logFormat },
-    `burn-after-reading listening on ${BASE_URL}`
+    { url: BASE_URL, port: PORT, trustProxy, logFormat, demoMode: app.locals.demoMode },
+    `burn-after-reading listening on ${BASE_URL}${app.locals.demoMode ? ' (public demo)' : ''}`
   );
 
   // Every link is built from BASE_URL, so a wrong one ships broken links. And

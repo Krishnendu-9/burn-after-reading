@@ -46,6 +46,7 @@ services:
       # json suits `docker compose logs` being piped into an aggregator.
       LOG_FORMAT: ${LOG_FORMAT:-json}
       METRICS_TOKEN: ${METRICS_TOKEN:-}
+      DEMO_MODE: ${DEMO_MODE:-}
 
       NODE_ENV: production
 
