@@ -1,16 +1,11 @@
 /**
- * End-to-end encryption, done in the browser before anything is sent.
+ * End-to-end encryption, before anything is sent. The message is sealed with
+ * a fresh AES-256-GCM key that only the link's #fragment carries, and browsers
+ * never send the fragment, so the server holds ciphertext it cannot open.
  *
- * The message is sealed with a fresh AES-256-GCM key that exists only in the
- * link's #fragment. Browsers never include the fragment in a request, so the
- * server stores — and later hands back — ciphertext it has no way to open. It
- * still wraps that in its own server-key layer as usual, so a stolen database
- * is sealed twice.
- *
- * Wire format: base64url(iv ‖ ciphertext ‖ tag). WebCrypto appends the GCM tag
- * to the ciphertext itself.
- *
- * No DOM access in here, so the test suite runs this exact file under Node.
+ * Wire format: base64url(iv ‖ ciphertext ‖ tag), specified with test vectors
+ * in docs/protocol.md. No DOM access: the CLI and the tests run this exact
+ * file under Node.
  */
 
 const ALGORITHM = 'AES-GCM';
@@ -59,19 +54,14 @@ const VERIFIER_LABEL = new TextEncoder().encode('burn-after-reading passphrase v
 const VERIFIER_ITERATIONS = 100_000;
 
 /**
- * What the browser sends in place of the passphrase, for an end-to-end secret.
+ * What is sent in place of the passphrase for an end-to-end secret. People
+ * reuse passphrases, so the real one never reaches the server. Salted with the
+ * link's key, the stand-in can't be turned back into the passphrase, and
+ * guesses can't be tested against it without the link. The server treats it as
+ * any passphrase: its scrypt layer and five-attempt limit work unchanged.
  *
- * People reuse passphrases, so the real one should not reach the server even
- * though the server never writes it down. This derives a stand-in from it,
- * salted with the link's key. The server treats the stand-in exactly as it
- * would the passphrase (its scrypt layer and the five-attempt limit work
- * unchanged), but cannot turn it back into the passphrase, and cannot even try
- * guesses against it without the key, which only the link carries.
- *
- * Both ends derive it the same way: the page that creates the secret, and the
- * confirmation page before it submits. The passphrase is trimmed and
- * NFKC-normalised first, as the server does, so the same words typed on a
- * different keyboard give the same result.
+ * Trimmed and NFKC-normalised first, so the same words typed on a different
+ * keyboard give the same result.
  *
  * @param {string} passphrase as typed; must not be blank
  * @param {string} keyText the link's key, base64url
