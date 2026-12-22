@@ -1,0 +1,51 @@
+{
+  "messages": [
+    {
+      "description": "ASCII",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "iv": "oKGio6Slpqeoqaqr",
+      "plaintext": "correct horse battery staple",
+      "ciphertext": "oKGio6SlpqeoqaqrhXcOXyCodp8KCvWgYlqivwTYPGLrlzEY_X5K44kJUMOhAzPNjcD4_O0l3Nw"
+    },
+    {
+      "description": "multi-line, non-ASCII",
+      "key": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+      "iv": "wMHCw8TFxsfIycrL",
+      "plaintext": "line one\nline two\t🔥 café",
+      "ciphertext": "wMHCw8TFxsfIycrLMy1eq1r1U45-1U1YzoPWuvD8rs5Kiw5rndXwxW0U7iwEfkQs2EXJ4w-3uus"
+    },
+    {
+      "description": "one character",
+      "key": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8",
+      "iv": "EBESExQVFhcYGRob",
+      "plaintext": "x",
+      "ciphertext": "EBESExQVFhcYGRobyDh6Jq5BgtlpLjSGI_E8Dvs"
+    }
+  ],
+  "verifiers": [
+    {
+      "description": "plain",
+      "passphrase": "open sesame",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "verifier": "wkypnzLEI2Zh-TVRa0-DVbT-kYKQ0te-VzzqtVU_l58"
+    },
+    {
+      "description": "surrounding spaces are trimmed (same result as \"open sesame\")",
+      "passphrase": "  open sesame  ",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "verifier": "wkypnzLEI2Zh-TVRa0-DVbT-kYKQ0te-VzzqtVU_l58"
+    },
+    {
+      "description": "NFKC: full-width letters normalise to ASCII (same result as \"open sesame\")",
+      "passphrase": "ｏｐｅｎ ｓｅｓａｍｅ",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "verifier": "wkypnzLEI2Zh-TVRa0-DVbT-kYKQ0te-VzzqtVU_l58"
+    },
+    {
+      "description": "non-ASCII",
+      "passphrase": "pässwörd 🔑",
+      "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+      "verifier": "x0x55QI-YHfBlwCvPFU7w9jznepyY5VilKj-y4Cd2yA"
+    }
+  ]
+}
