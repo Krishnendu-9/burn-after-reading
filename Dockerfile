@@ -5,7 +5,7 @@
 
 # ---------------------------------------------------------------- build ----
 # Full dependency tree, used only to compile the front end.
-FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS build
+FROM node:25-trixie-slim@sha256:aabbe39553d15ede8a97cc60c9e1a97034ff772afcf696ea42b94e7f5f2ec71b AS build
 
 WORKDIR /app
 
@@ -22,7 +22,7 @@ RUN npm run build
 # ----------------------------------------------------------------- deps ----
 # Production dependencies only, installed where npm exists; the runtime image
 # has no npm, no shell and no package manager.
-FROM node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298 AS deps
+FROM node:25-trixie-slim@sha256:aabbe39553d15ede8a97cc60c9e1a97034ff772afcf696ea42b94e7f5f2ec71b AS deps
 
 WORKDIR /app
 COPY package.json package-lock.json ./
