@@ -5,7 +5,7 @@ that shows it. Test names are given exactly, so `node --test --test-name-pattern
 "<name>"` runs any one of them. Residual risks point to the README's known
 limitations.
 
-Last reviewed 2026-11-23, against `main`.
+Last reviewed 2026-12-19.
 
 ## Getting at a secret
 
@@ -71,4 +71,7 @@ See the README's threat model and known limitations: a malicious operator
 shipping modified JavaScript, a bearer link without a passphrase, plaintext in
 JavaScript strings until garbage collection, no forward secrecy for
 server-encrypted secrets, `attempts` unauthenticated against database writers,
-and copies of the link outside the app.
+copies of the link outside the app, and a secret lost when delivery fails after
+the burn ([ADR 0007](adr/0007-at-most-once.md); the page that fails to render
+then says the secret is gone: `burn.test.js`, *a secret whose page fails to
+render is reported as opened, never as still there*).

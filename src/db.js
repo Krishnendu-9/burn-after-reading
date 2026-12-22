@@ -271,8 +271,10 @@ export class UnreadableSecretError extends Error {
 }
 
 /**
- * Fetch, unseal and destroy a secret, handing the plaintext to exactly one
- * caller. The whole guarantee of the app lives here.
+ * Fetch, unseal and destroy a secret, handing the plaintext to at most one
+ * caller. The whole guarantee of the app lives here. Whether that caller's
+ * response then arrives is out of its hands: delivery is at most once
+ * (docs/adr/0007-at-most-once.md).
  *
  * Unsealing is async (scrypt runs on the thread pool), so no lock can be held
  * across it, and several callers may unseal the same row at once. The DELETE

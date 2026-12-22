@@ -12,6 +12,7 @@ before these records existed come from git history.
 | [0004](0004-sqlite-for-everything.md) | SQLite for secrets and rate limits, no other service | Accepted |
 | [0005](0005-bind-the-row-into-the-ciphertext.md) | The row's columns are GCM associated data | Accepted |
 | [0006](0006-cap-scrypt-below-the-thread-pool.md) | scrypt never takes the last thread-pool thread | Accepted |
+| [0007](0007-at-most-once.md) | Delivery is at most once, not exactly once | Accepted |
 
 New records use the same headings: Context, Decision, Consequences,
 Alternatives.

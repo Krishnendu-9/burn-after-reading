@@ -25,17 +25,20 @@ export async function bootTestApp(options = {}) {
     import('../src/db.js')
   ]);
 
-  const server = createApp({
+  const expressApp = createApp({
     baseUrl: 'http://127.0.0.1',
     logRequests: false, // keeps the test output readable
     ...options
-  }).listen(0);
+  });
+  const server = expressApp.listen(0);
   await new Promise((resolve) => server.once('listening', resolve));
 
   const { port } = server.address();
 
   return {
     db,
+    // For tests that need to break the app from inside, e.g. a failing render.
+    expressApp,
     url: (pathname) => `http://127.0.0.1:${port}${pathname}`,
     async close() {
       await new Promise((resolve) => server.close(resolve));

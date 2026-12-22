@@ -61,6 +61,14 @@ const MAX_STORED_SECRETS = envNumber('MAX_SECRETS', 10_000);
 
 const wantsJson = (req) => req.originalUrl.startsWith('/api/');
 
+/**
+ * Shown when a secret was burned but its page could not be rendered. The
+ * secret is gone either way: a burn is never undone (ADR 0007).
+ */
+const OPENED_BUT_NOT_SHOWN =
+  'This secret was opened and deleted, but the page that should have shown it ' +
+  'failed. It cannot be shown again: ask the sender for a new link.';
+
 /** SQLite's "YYYY-MM-DD HH:MM:SS" is UTC with no zone; say so. */
 const isoUtc = (sqliteTime) => `${sqliteTime.replace(' ', 'T')}Z`;
 
@@ -406,11 +414,28 @@ export function createApp({
       case 'ok':
         // For an end-to-end secret `message` is still ciphertext; the page
         // decrypts it with the key from the #fragment.
-        return res.render('secret', {
-          message: result.message,
-          createdAt: result.createdAt,
-          clientEncrypted: result.clientEncrypted
-        });
+        //
+        // The row is already gone. Should the page fail to render, the error
+        // handler's "it may still be there" would be false, so this failure
+        // gets its own answer. Delivery is at most once (ADR 0007).
+        return res.render(
+          'secret',
+          {
+            message: result.message,
+            createdAt: result.createdAt,
+            clientEncrypted: result.clientEncrypted
+          },
+          (error, html) => {
+            if (!error) return res.send(html);
+            logEvent(
+              'error',
+              'secret_render_failed',
+              { message: error.message, stack: error.stack ?? null },
+              `[error] a burned secret's page failed to render — ${error.message}\n${error.stack ?? ''}`
+            );
+            res.status(500).render('destroyed', { reason: OPENED_BUT_NOT_SHOWN });
+          }
+        );
       case 'locked': {
         const left = result.attemptsLeft;
         return res.status(401).render('reveal', {

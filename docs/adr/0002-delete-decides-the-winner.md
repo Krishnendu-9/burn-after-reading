@@ -1,10 +1,11 @@
 # 0002. The `DELETE`, not a lock, decides who gets the secret
 
-Accepted · 2026-09-27
+Accepted · 2026-09-27 · what happens after the winner is chosen:
+[0007](0007-at-most-once.md)
 
 ## Context
 
-"Readable exactly once" has to hold when several requests for the same link
+"Readable only once" has to hold when several requests for the same link
 arrive together: a double click, a prefetching browser, or an attacker racing
 the recipient. Opening a passphrase-protected secret takes about 100 ms of
 scrypt, which runs asynchronously on the thread pool, so a database lock can't

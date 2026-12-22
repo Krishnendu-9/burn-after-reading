@@ -831,6 +831,40 @@ test('an error on a reveal never writes the token to the logs', async () => {
   assert.equal(app.db.countLive(body.token), 1);
 });
 
+test('a secret whose page fails to render is reported as opened, never as still there', async () => {
+  // The burn commits before the page is rendered, so a render failure loses
+  // the secret (ADR 0007). The generic error page would say "it may still be
+  // there" and keep the link's key; this one must say it is gone.
+  const { body } = await createSecret(app, 'the page for this will break');
+
+  const realRender = app.expressApp.render;
+  app.expressApp.render = function (view, options, done) {
+    if (view === 'secret') return done(new Error('template broke'));
+    return realRender.call(this, view, options, done);
+  };
+
+  let response;
+  let html;
+  let lines;
+  try {
+    lines = await captureLogs(async () => {
+      response = await reveal(app, body.token);
+      html = await response.text();
+    });
+  } finally {
+    app.expressApp.render = realRender;
+  }
+
+  assert.equal(response.status, 500);
+  assert.match(html, /opened and deleted/);
+  assert.doesNotMatch(html, /may still be there/);
+  assert.doesNotMatch(html, /the page for this will break/, 'the plaintext is not on the page');
+  assert.match(html, /<body[^>]*data-reveal-ended/, 'the page tells main.js to drop the key');
+  assert.equal(app.db.countLive(body.token), 0, 'the burn is not undone');
+  assert.ok(lines.some((line) => line.includes('failed to render')), 'the failure is logged');
+  assert.ok(!lines.join('\n').includes(body.token), 'without the token');
+});
+
 /* ------------------------------------------------- cross-site API requests */
 
 test('another site cannot create secrets through its visitors', async () => {
