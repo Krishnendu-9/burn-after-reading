@@ -45,6 +45,7 @@ services:
       LOG_REQUESTS: ${LOG_REQUESTS:-}
       # json suits `docker compose logs` being piped into an aggregator.
       LOG_FORMAT: ${LOG_FORMAT:-json}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
 
       NODE_ENV: production
 
@@ -55,16 +56,27 @@ services:
 
     # The image already declares a HEALTHCHECK against /healthz; this only makes
     # the timings explicit so `docker compose ps` reports health promptly.
+    # The runtime image is distroless, so node is called by its full path.
     healthcheck:
       test:
         - CMD
-        - node
+        - /nodejs/bin/node
         - -e
         - "fetch('http://127.0.0.1:3000/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
+
+    # Hardening. Nothing outside the volume is writable (a small /tmp aside,
+    # for SQLite's temporary files); no Linux capabilities, since port 3000
+    # needs none; and no process can gain privileges it started without.
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
 
     # Node handles SIGTERM itself and needs a moment to drain connections and
     # checkpoint SQLite. The default 10s grace matches the app's own timeout.
