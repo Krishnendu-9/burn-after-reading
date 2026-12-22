@@ -1,0 +1,28 @@
+# Alternative: expose an instance on your own machine through a Cloudflare
+# Tunnel, with no open ports and no public IP. Read the trust note in
+# docs/deploy.md first: Cloudflare terminates TLS, so it sees the pages it
+# serves.
+#
+#   docker compose -f docker-compose.yml -f deploy/compose.tunnel.yml up -d --build
+#
+# Needs DOMAIN and TUNNEL_TOKEN (from the Cloudflare dashboard) in .env.
+services:
+  app:
+    ports: !reset []
+    environment:
+      BASE_URL: https://${DOMAIN:?set DOMAIN in .env}
+      TRUST_PROXY: '1'
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.7@sha256:4955524aeaa379e154023d5a027c250f7b35041a2e7e950cf13f144bc9b9c5ba
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
+    depends_on:
+      app:
+        condition: service_healthy
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

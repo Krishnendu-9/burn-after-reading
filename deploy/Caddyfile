@@ -1,0 +1,15 @@
+# Caddy in front of the app: automatic HTTPS from Let's Encrypt, HTTP/2 and
+# HTTP/3, and redirects from http://. DOMAIN comes from .env.
+#
+# No `log` directive on purpose. Caddy's access log records each request's
+# path, and a secret's path carries its token. The app logs requests itself,
+# with tokens redacted.
+{$DOMAIN} {
+	encode zstd gzip
+
+	reverse_proxy app:3000
+
+	# The app sets its own security headers (CSP, HSTS once it sees HTTPS
+	# through TRUST_PROXY, and the rest). Only Caddy's banner goes.
+	header -Server
+}
