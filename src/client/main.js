@@ -80,43 +80,68 @@ if (nav) {
  * [data-passphrase-field] wrapper, so a typo can be caught before it costs a
  * send or a reveal attempt. Used by the compose form and the reveal page.
  *
+ * @param {HTMLButtonElement} button
  * @returns {(visible: boolean) => void} sets the state directly, e.g. to hide
  *   the passphrase again once the form has been submitted.
  */
 function bindPassphraseToggle(button) {
-  const input = button.closest('[data-passphrase-field]').querySelector('input');
+  const field = button.closest('[data-passphrase-field]') ?? button;
+  const input = required(field, 'input', HTMLInputElement);
+  const eye = required(button, '[data-eye]', SVGElement);
+  const eyeOff = required(button, '[data-eye-off]', SVGElement);
 
+  /** @param {boolean} visible */
   const setVisible = (visible) => {
     input.type = visible ? 'text' : 'password';
     button.setAttribute('aria-pressed', String(visible));
     button.setAttribute('aria-label', visible ? 'Hide passphrase' : 'Show passphrase');
-    button.querySelector('[data-eye]').classList.toggle('hidden', visible);
-    button.querySelector('[data-eye-off]').classList.toggle('hidden', !visible);
+    eye.classList.toggle('hidden', visible);
+    eyeOff.classList.toggle('hidden', !visible);
   };
 
   button.addEventListener('click', () => setVisible(input.type === 'password'));
   return setVisible;
 }
 
+/**
+ * An element the page's template always renders, checked to be the expected
+ * kind. Throws, naming the selector, if template and script have drifted
+ * apart, rather than failing later on a null.
+ *
+ * @template {Element} T
+ * @param {ParentNode} root
+ * @param {string} selector
+ * @param {{ new (): T, prototype: T }} type
+ * @returns {T}
+ */
+function required(root, selector, type) {
+  const element = root.querySelector(selector);
+  if (!(element instanceof type)) {
+    throw new Error(`main.js: expected a ${type.name} matching ${selector}`);
+  }
+  return element;
+}
+
 /* ----------------------------------------------------------- compose form */
 
 const form = document.querySelector('[data-secret-form]');
 
-if (form) {
-  const textarea = form.querySelector('[data-message]');
-  const submit = form.querySelector('[data-submit]');
-  const submitLabel = form.querySelector('[data-submit-label]');
-  const counter = document.querySelector('[data-counter]');
-  const progress = document.querySelector('[data-progress]');
-  const errorBox = document.querySelector('[data-error]');
+if (form instanceof HTMLFormElement) {
+  const textarea = required(form, '[data-message]', HTMLTextAreaElement);
+  const submit = required(form, '[data-submit]', HTMLButtonElement);
+  const submitLabel = required(form, '[data-submit-label]', HTMLElement);
+  const counter = required(document, '[data-counter]', HTMLElement);
+  const progress = required(document, '[data-progress]', HTMLElement);
+  const errorBox = required(document, '[data-error]', HTMLElement);
+  const errorText = required(errorBox, '[data-error-text]', HTMLElement);
   // Swapped with the `hidden` attribute, not the class: both panels carry
   // xl:flex for the two-column layout, which would override a `hidden` class.
-  const composePanel = document.querySelector('[data-compose]');
-  const resultPanel = document.querySelector('[data-result]');
-  const linkInput = document.querySelector('[data-link]');
-  const expiryLabel = document.querySelector('[data-expiry]');
+  const composePanel = required(document, '[data-compose]', HTMLElement);
+  const resultPanel = required(document, '[data-result]', HTMLElement);
+  const linkInput = required(document, '[data-link]', HTMLTextAreaElement);
+  const expiryLabel = required(document, '[data-expiry]', HTMLElement);
   const maxLength = Number(textarea.getAttribute('maxlength')) || 10000;
-  const passphraseInput = form.querySelector('[name="passphrase"]');
+  const passphraseInput = required(form, '[name="passphrase"]', HTMLInputElement);
   const minPassphrase = Number(passphraseInput.getAttribute('minlength')) || 4;
 
   // Without WebCrypto (a page served over plain HTTP from anywhere but
@@ -125,11 +150,13 @@ if (form) {
   // anyway takes a deliberate tick, rather than a note on the result screen
   // once it is too late.
   const encryptsLocally = e2e.isSupported();
-  const insecureAck = form.querySelector('[data-insecure-ack]');
+  /** @type {HTMLInputElement | null} */
+  const insecureAck = form.querySelector('input[data-insecure-ack]');
   if (!encryptsLocally) form.querySelector('[data-insecure]')?.classList.remove('hidden');
 
+  /** @param {string} [message] */
   const showError = (message) => {
-    errorBox.querySelector('[data-error-text]').textContent = message ?? '';
+    errorText.textContent = message ?? '';
     errorBox.classList.toggle('hidden', !message);
   };
 
@@ -155,14 +182,14 @@ if (form) {
   sync();
 
   // The shortcut hint defaults to Ctrl; Apple keyboards use ⌘ instead.
-  const isApple = /Mac|iPhone|iPad/.test(
-    navigator.userAgentData?.platform ?? navigator.platform ?? ''
-  );
+  // userAgentData is Chromium-only and not yet in TypeScript's DOM types.
+  const uaData = /** @type {{ userAgentData?: { platform?: string } }} */ (navigator).userAgentData;
+  const isApple = /Mac|iPhone|iPad/.test(uaData?.platform ?? navigator.platform ?? '');
   const shortcut = form.querySelector('[data-shortcut]');
   if (shortcut && isApple) shortcut.textContent = '⌘ ↵';
 
   const setPassphraseVisible = bindPassphraseToggle(
-    form.querySelector('[data-toggle-passphrase]')
+    required(form, '[data-toggle-passphrase]', HTMLButtonElement)
   );
 
   // Ctrl/Cmd + Enter submits.
@@ -209,6 +236,7 @@ if (form) {
       // page and the key never reaches the server at all. Without WebCrypto
       // (a plain-HTTP origin) the server encrypts it instead; the form warned
       // about that before sending, and the result screen says so again.
+      /** @type {string | null} */
       let key = null;
       if (encryptsLocally) {
         const sealed = await e2e.encryptMessage(textarea.value);
@@ -253,7 +281,7 @@ if (form) {
       // Focus the copy button rather than pre-selecting the link: a selected
       // link is harder to read, and copying is the next step anyway — Enter
       // or Space does it from here.
-      resultPanel.querySelector('[data-copy]')?.focus();
+      /** @type {HTMLElement | null} */ (resultPanel.querySelector('[data-copy]'))?.focus();
       textarea.value = '';
       passphraseInput.value = '';
       setPassphraseVisible(false);
@@ -294,14 +322,17 @@ const tabStorage = (() => {
   }
 })();
 
-if (revealForm) {
-  const baseAction = revealForm.getAttribute('action');
+if (revealForm instanceof HTMLFormElement) {
+  const baseAction = revealForm.getAttribute('action') ?? '';
   const keyFound = document.querySelector('[data-key-found]');
+  /** @type {HTMLButtonElement | null} */
   const button = revealForm.querySelector('[data-reveal-submit]');
   const label = revealForm.querySelector('[data-reveal-label]');
-  const idleLabel = label?.textContent;
-  const passphraseField = revealForm.querySelector('[name="passphrase"]');
+  const idleLabel = label?.textContent ?? '';
+  /** @type {HTMLInputElement | null} */
+  const passphraseField = revealForm.querySelector('input[name="passphrase"]');
   // The link's key, once applyKey has found it; null for a link without one.
+  /** @type {string | null} */
   let linkKeyText = null;
 
   // An end-to-end link keeps its key in the #fragment. It leaves this page's
@@ -338,6 +369,7 @@ if (revealForm) {
     resetForm();
   });
 
+  /** @type {HTMLButtonElement | null} */
   const toggle = revealForm.querySelector('[data-toggle-passphrase]');
   const setPassphraseVisible = toggle ? bindPassphraseToggle(toggle) : null;
 
@@ -390,6 +422,7 @@ const revealEndKey = document.body.hasAttribute('data-reveal-ended')
   : null;
 
 // The server handed back ciphertext it cannot read; the key came with the link.
+/** @type {HTMLElement | null} */
 const sealedBody = document.querySelector('[data-secret][data-ciphertext]');
 
 if (sealedBody) {
@@ -409,7 +442,7 @@ if (sealedBody) {
         'fresh link, and copy all of it.'
     );
   } else {
-    e2e.decryptMessage(sealedBody.dataset.ciphertext, key).then(
+    e2e.decryptMessage(sealedBody.dataset.ciphertext ?? '', key).then(
       (plaintext) => {
         sealedBody.textContent = plaintext;
       },
@@ -446,10 +479,11 @@ if (secretBody && revealButton) {
 // The server renders UTC because it can't know the reader's time zone; the
 // browser can. "created 2 minutes ago · 27 Sep 2026, 1:34 PM", in the
 // reader's own locale and zone. The exact UTC value stays in the title.
-const createdAt = document.querySelector('[data-created]');
+/** @type {HTMLTimeElement | null} */
+const createdAt = document.querySelector('time[data-created]');
 const created = createdAt ? new Date(createdAt.dateTime) : null;
 
-if (created && !Number.isNaN(created.getTime())) {
+if (createdAt && created && !Number.isNaN(created.getTime())) {
   const absolute = new Intl.DateTimeFormat(undefined, {
     dateStyle: 'medium',
     timeStyle: 'short'
@@ -460,7 +494,9 @@ if (created && !Number.isNaN(created.getTime())) {
     // Clamped at zero: a server clock slightly ahead would otherwise read as
     // "in 1 minute".
     const seconds = Math.max(0, (Date.now() - created.getTime()) / 1000);
-    for (const [unit, size] of [['day', 86_400], ['hour', 3_600], ['minute', 60]]) {
+    /** @type {[Intl.RelativeTimeFormatUnit, number][]} */
+    const units = [['day', 86_400], ['hour', 3_600], ['minute', 60]];
+    for (const [unit, size] of units) {
       if (seconds >= size) return relativeFormat.format(-Math.floor(seconds / size), unit);
     }
     return 'just now';
@@ -477,12 +513,16 @@ if (created && !Number.isNaN(created.getTime())) {
 
 /* ------------------------------------------------------ copy to clipboard */
 
-for (const button of document.querySelectorAll('[data-copy]')) {
+for (const button of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll('[data-copy]'))) {
   button.addEventListener('click', async () => {
-    const target = document.querySelector(button.dataset.copy);
+    const selector = button.dataset.copy;
+    const target = selector ? document.querySelector(selector) : null;
     if (!target) return;
 
-    const value = 'value' in target ? target.value : target.textContent;
+    const value =
+      target instanceof HTMLTextAreaElement || target instanceof HTMLInputElement
+        ? target.value
+        : (target.textContent ?? '');
 
     try {
       await navigator.clipboard.writeText(value);
@@ -499,7 +539,7 @@ for (const button of document.querySelectorAll('[data-copy]')) {
       scratch.remove();
     }
 
-    const label = button.querySelector('[data-copy-label]') ?? button;
+    const label = /** @type {HTMLElement} */ (button.querySelector('[data-copy-label]') ?? button);
     if (label.dataset.busy) return;
 
     // Swap the copy icon for a check while the label says so.

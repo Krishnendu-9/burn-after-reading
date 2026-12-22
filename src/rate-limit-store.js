@@ -1,16 +1,9 @@
 import { db } from './db.js';
 
 /**
- * A rate-limit store backed by the SQLite file the app already has open.
- *
- * express-rate-limit ships with an in-memory store, which has two problems here:
- * counters reset on every restart (so an attacker just waits for a deploy), and
- * running more than one process gives each its own budget — two instances of a
- * "20 per 15 minutes" limit quietly allow 40.
- *
- * Redis would be the usual answer. Using the existing database keeps the project
- * to a single file with no extra service to run, which is the whole point of
- * choosing SQLite in the first place.
+ * A rate-limit store in the SQLite file the app already has open. The default
+ * in-memory store resets on every restart and gives each process its own
+ * budget. Redis is the usual fix; this one needs no extra service.
  */
 
 db.exec(`
@@ -24,6 +17,7 @@ db.exec(`
 `);
 
 const statements = {
+  /** @type {import('better-sqlite3').Statement<[string], { hits: number, reset_at: number }>} */
   get: db.prepare('SELECT hits, reset_at FROM rate_limits WHERE key = ?'),
   start: db.prepare(`
     INSERT INTO rate_limits (key, hits, reset_at) VALUES (?, 1, ?)
@@ -38,10 +32,8 @@ const statements = {
 };
 
 /**
- * Reading and writing in one transaction matters: without it, two requests
- * arriving together can both read the same count and both write count+1,
- * losing a hit and letting a caller slip past the limit. Built once and shared
- * by every store; the arguments carry what differs.
+ * Read and write in one transaction, or two requests arriving together both
+ * write count+1 and one hit is lost.
  */
 const incrementWindow = db.transaction((scoped, now, windowMs) => {
   const existing = statements.get.get(scoped);
@@ -80,12 +72,9 @@ export class SqliteRateLimitStore {
   }
 
   increment(key) {
-    // Immediate, for the same reason as recordFailedAttempt in db.js: it takes
-    // the write lock before the read. A deferred transaction reads first and
-    // then has to upgrade, and SQLite refuses that upgrade with SQLITE_BUSY,
-    // without waiting, whenever another connection has written in between.
-    // Immediate waits its turn instead (the 5 s busy timeout), so several
-    // processes sharing the file all get counted.
+    // Immediate: a deferred transaction that reads first is refused its upgrade
+    // to a write with SQLITE_BUSY, without waiting, if another process wrote in
+    // between. Taking the write lock up front waits its turn instead.
     const { hits, resetAt } = incrementWindow.immediate(this.#key(key), Date.now(), this.windowMs);
     return { totalHits: hits, resetTime: new Date(resetAt) };
   }

@@ -1,24 +1,18 @@
 /**
- * Logging, built around what must *not* be recorded.
- *
- * The URL of a secret is the secret — anyone reading `/s/<token>` out of a log
- * file before the recipient opens the link gets the plaintext. So the token is
- * replaced before anything is written, and the request body is never touched at
- * all.
- *
- * Client IPs are deliberately left out too. Rate limiting already handles abuse,
- * and a tool built so that secrets stop existing should not keep a durable record
- * of who opened which link and when.
+ * Logging, built around what must *not* be recorded: a secret's URL is as good
+ * as the secret, so tokens are replaced before anything is written, and request
+ * bodies are never touched. Client IPs are left out too; a tool built so that
+ * secrets stop existing should not keep a record of who opened which link.
  */
 
 let format = 'text';
 
 /**
- * `text` is readable in a terminal; `json` emits one object per line for a log
- * aggregator. Set once at startup — every log line in the app goes through
- * logEvent(), so the whole stream stays in one format rather than mixing the two,
- * which is what breaks aggregator parsing.
+ * `text` for a terminal, `json` (one object per line) for an aggregator. Set
+ * once at startup; every line goes through logEvent(), so the stream never
+ * mixes the two.
  */
+/** @param {{ format?: string | null }} [options] */
 export function configureLogging({ format: requested } = {}) {
   format = requested === 'json' ? 'json' : 'text';
   return format;
@@ -31,7 +25,7 @@ export function configureLogging({ format: requested } = {}) {
  *                            a passphrase, or anything from a request body
  * @param {string} [text]     human-readable rendering for the text format
  */
-export function logEvent(level, event, fields = {}, text) {
+export function logEvent(level, event, fields = {}, text = undefined) {
   const write = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
 
   if (format === 'json') {
@@ -51,12 +45,11 @@ export function logEvent(level, event, fields = {}, text) {
 const TOKEN_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 
 /**
- * Anything under /s/ carries a token, whatever shape it is and in whatever
- * case: Express routes are case-insensitive, so /S/<token> reaches the same
- * handler, and was once logged in full because only "/s/" was checked. A
- * token anywhere else in a path is replaced too, so a link mangled on its way
- * here (a doubled slash, an extra prefix) is still never written down.
+ * Anything under /s/, in any case (Express routes are case-insensitive), is
+ * logged as /s/:token. A token anywhere else in a path is replaced too, so a
+ * mangled link (a doubled slash, an extra prefix) is never written down either.
  */
+/** @param {string} pathname */
 function redactPath(pathname) {
   if (/^\/+s(\/|$)/i.test(pathname)) return '/s/:token';
   return pathname.replace(TOKEN_ANYWHERE, ':token');
@@ -67,9 +60,8 @@ export function requestLogger(req, res, next) {
 
   res.on('finish', () => {
     const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
-    // originalUrl, not path: a mounted handler such as express.static('/dist')
-    // strips its prefix from req.path, so bundle requests logged as /assets/….
-    // The query string is dropped; nothing in this app puts data there.
+    // originalUrl: a mounted handler strips its prefix from req.path. The
+    // query string is dropped; nothing in this app puts data there.
     const path = redactPath(req.originalUrl.split('?')[0]);
     const status = res.statusCode;
 

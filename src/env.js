@@ -1,20 +1,19 @@
 /**
- * Environment readers that treat "unset" and "set but empty" as the same thing.
- *
- * This exists because of a real bug. `.env.example` ships every optional value
- * blank, so a copied `.env` contains lines like `MAX_SECRETS=`. The .env loader
- * (dotenv then, Node's own now) reads that as an empty string, and
- * `process.env.MAX_SECRETS ?? 10000` returns `''` — `??` only catches null and
- * undefined. `Number('')` is 0, so the storage ceiling
- * became zero and the app refused to store anything at all.
- *
- * Anything read from the environment should go through here.
+ * Environment readers that treat "unset" and "set but empty" alike.
+ * `.env.example` ships optional values blank, so a copied `.env` holds lines
+ * like `MAX_SECRETS=`; read naively, `Number('')` is 0 and the storage
+ * ceiling becomes zero. Everything read from the environment goes through here.
  */
 
 import fs from 'node:fs';
 
-/** @returns {string|null} the trimmed value, or `fallback` when blank/unset. */
-export function envString(name, fallback = null) {
+/**
+ * @template {string | null} [F=null]
+ * @param {string} name
+ * @param {F} [fallback]
+ * @returns {string | F} the trimmed value, or `fallback` when blank or unset.
+ */
+export function envString(name, fallback = /** @type {F} */ (null)) {
   const raw = process.env[name];
   if (raw === undefined || raw === null) return fallback;
 
@@ -30,6 +29,7 @@ export function envString(name, fallback = null) {
  * process listing and anything else that dumps the environment. Setting both
  * is refused rather than silently preferring one.
  *
+ * @param {string} name
  * @returns {string|null} the trimmed value, or null when neither is set.
  */
 export function envSecret(name) {
@@ -60,6 +60,10 @@ export function envSecret(name) {
  * A positive number, or the fallback. Zero, negatives, and anything unparseable
  * fall back rather than silently disabling whatever they configure.
  */
+/**
+ * @param {string} name
+ * @param {number} fallback
+ */
 export function envNumber(name, fallback) {
   const raw = envString(name);
   if (raw === null) return fallback;
@@ -69,6 +73,10 @@ export function envNumber(name, fallback) {
 }
 
 /** Anything but false/0/no/off counts as on. */
+/**
+ * @param {string} name
+ * @param {boolean} fallback
+ */
 export function envFlag(name, fallback) {
   const raw = envString(name);
   if (raw === null) return fallback;
@@ -79,6 +87,9 @@ export function envFlag(name, fallback) {
 /**
  * How many reverse-proxy hops to trust. Accepts a count, a boolean, or a named
  * value Express understands such as `loopback`.
+ *
+ * @param {string} name
+ * @returns {boolean | number | string}
  */
 export function envTrustProxy(name) {
   const raw = envString(name);

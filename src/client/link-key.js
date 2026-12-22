@@ -1,37 +1,27 @@
 /**
- * Keeps an end-to-end link's key out of the browser's session history.
+ * Keeps an end-to-end link's key out of the tab's session history, where Back
+ * or a restored session would otherwise show it after the secret is gone.
  *
- * The key arrives in the #fragment, so the confirmation page's history entry
- * starts out holding it in its URL, where Back, the tab's history and a
- * restored session can all show it long after the secret is gone. Instead:
+ * - The confirmation page moves the key from its URL into sessionStorage, under
+ *   the link's path, as it loads.
+ * - Every page that ends a reveal (the secret, or "destroyed") takes it from
+ *   there, deletes it, and strips any fragment from its own URL.
  *
- * - The confirmation page moves the key out of its URL as it loads, into
- *   sessionStorage under the link's path. The reveal form no longer carries the
- *   key, so it never appears in another URL either.
- * - Every page that ends a reveal (the secret, or the "destroyed" page) reads
- *   the key from there, removes it, and strips any fragment from its own URL.
+ * Why sessionStorage: until the reveal the key must survive a reload and a
+ * crash restore, or the secret burns undecryptable. It belongs to the tab, not
+ * to one history entry, so deleting it also covers a reader who went Back after
+ * a wrong passphrase. Without storage the key stays in the URL; losing it would
+ * be worse.
  *
- * Why storage, rather than memory or the history entry's state: until the reveal
- * the key must survive a reload and a crash restore, or the reveal that follows
- * destroys the secret with no way to decrypt it. sessionStorage survives both and
- * belongs to the tab, not to an entry, so removing it on the result page also
- * covers a reader who went Back after a wrong passphrase. history.state would
- * need clearing on submit, before the outcome is known.
+ * Out of reach: the browser's global history records the original URL, key
+ * included, before any script runs (see the README's known limitations).
  *
- * If storage is unavailable, the URL keeps the key as before. Losing the key
- * would be worse than leaving it there.
- *
- * What this cannot reach: the browser records the original URL, key included,
- * in its global history when the page first loads, before any script runs. The
- * README's known limitations cover that.
- *
- * No DOM access in here, so the test suite runs this exact file under Node.
+ * No DOM access, so the unit tests run this exact file under Node; the
+ * browser tests run it for real.
  */
 
-// Lowercased and without a trailing slash, matching the /s/<token> the reveal
-// form posts to. The server redirects other spellings of a link to that one,
-// but if a page is ever reached at a variant (/S/…, /s/…/), the two ends must
-// still agree, or the secret page finds no key and the secret burns unread.
+// Normalised like the /s/<token> the form posts to, so a page reached at a
+// variant spelling (/S/…, /s/…/) still files and finds the key under one name.
 const storageKey = (location) =>
   `e2e-key:${location.pathname.toLowerCase().replace(/\/+$/, '')}`;
 
@@ -60,6 +50,7 @@ function read(storage, location) {
 export function takeKey(location, history, storage) {
   const fromUrl = fragmentOf(location);
   if (!fromUrl) return { key: read(storage, location), inUrl: false };
+  if (!storage) return { key: fromUrl, inUrl: true };
 
   try {
     storage.setItem(storageKey(location), fromUrl);

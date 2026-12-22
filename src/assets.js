@@ -6,6 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MANIFEST_PATH = path.join(__dirname, '..', 'public', 'dist', '.vite', 'manifest.json');
 const ENTRY = 'src/client/main.js';
 
+/** @type {{ js: string, css: string[] } | null} */
 let cached = null;
 
 /**
