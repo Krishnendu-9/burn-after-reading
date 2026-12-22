@@ -84,6 +84,105 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      # The JavaScript checked against its JSDoc in strict mode. Nothing is
+      # compiled; see tsconfig.json for the two relaxations.
+      - name: Type check
+        run: npm run typecheck
+
+  # The suite again under c8, failing below the thresholds in .c8rc.json. Its
+  # own job so a coverage drop reads differently from a failing test.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install from the lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Tests with coverage
+        run: npm run test:coverage
+
+      - name: Keep the HTML report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: coverage/
+          retention-days: 7
+
+  # The real pages in Chromium, Firefox and WebKit: what leaves the page,
+  # where the link's key goes, what Back finds, and no CSP or Trusted Types
+  # violation anywhere. See browser/reveal.spec.js.
+  browser:
+    name: Browser tests (Chromium, Firefox, WebKit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install from the lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Install the browsers and their system libraries
+        run: npx playwright install --with-deps chromium firefox webkit
+
+      - name: Run the browser tests
+        run: npm run test:browser
+
+      - name: Keep the report and traces of any failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 7
+
+  # The thread-pool benchmark from ADR 0006, on Linux. Informational: shared
+  # runners are too noisy to fail a build on timings, so the table goes to
+  # the run's summary page instead.
+  bench:
+    name: Benchmark (scrypt cap)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install from the lockfile
+        run: npm ci --ignore-scripts
+
+      - name: Build the front end
+        run: npm run build
+
+      - name: Run the benchmark
+        run: |
+          node scripts/bench.js | tee bench.txt
+          { echo '### Static-asset latency under a burst of passphrase checks'; echo '```'; cat bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
   # The tests run with every dependency installed; the image installs
   # production dependencies only and copies a subset of the files. This is the
   # one place that starts the app the way production does, so a runtime import
@@ -101,11 +200,14 @@ jobs:
       - name: Build the image
         run: docker build --tag burn-after-reading:ci .
 
-      # A throwaway key that exists only for this run. The health check runs
-      # every 2 s here instead of 30 s, so its result is known quickly.
-      - name: Start it with a throwaway key
+      # A throwaway key that exists only for this run, and the same hardening
+      # as docker-compose.yml, so the smoke test proves the app runs under it.
+      # The health check runs every 2 s here instead of 30 s.
+      - name: Start it hardened, with a throwaway key
         run: |
           docker run --detach --name smoke --publish 3000:3000 \
+            --read-only --tmpfs /tmp:size=16m,mode=1777 \
+            --cap-drop ALL --security-opt no-new-privileges:true \
             --env SECRET_KEY="$(openssl rand -hex 32)" \
             --env BASE_URL=http://localhost:3000 \
             --health-interval 2s --health-start-period 5s \
@@ -118,7 +220,16 @@ jobs:
       - name: "Smoke test: health, create a secret, reveal it once"
         run: node .github/ci/smoke-test.mjs http://localhost:3000
 
-      - name: The image's own health check passes, and it runs as node
+      # The CLI against the real image: encrypted here, revealed once, gone.
+      # It has no dependencies, so it runs without npm ci.
+      - name: "Smoke test: the CLI round-trips an end-to-end secret"
+        run: |
+          link=$(printf 'cli-smoke' | node cli/bar.js send --server http://localhost:3000)
+          [ "$(node cli/bar.js read "$link")" = cli-smoke ]
+          node cli/bar.js read "$link" && exit 1 || [ $? -eq 3 ]
+
+      # Distroless has no `id` to exec, so the user is read from outside.
+      - name: The image's own health check passes, and it runs as uid 1000
         run: |
           for i in $(seq 1 30); do
             status=$(docker inspect --format '{{.State.Health.Status}}' smoke)
@@ -127,11 +238,43 @@ jobs:
           done
           echo "HEALTHCHECK status: $status"
           [ "$status" = healthy ]
-          [ "$(docker exec smoke id -un)" = node ]
+          [ "$(docker inspect --format '{{.Config.User}}' smoke)" = 1000:1000 ]
+          # docker top needs the pid column to match processes.
+          [ "$(docker top smoke -eo pid,uid | awk 'NR > 1 { print $2 }' | sort -u)" = 1000 ]
+          [ "$(docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' smoke)" = true ]
 
       - name: Container logs
         if: ${{ !cancelled() }}
         run: docker logs smoke
+
+      # Every OS package and npm module in the image, as CycloneDX, kept with
+      # the run so any build can be checked against a later advisory.
+      - name: Software bill of materials for the image
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: burn-after-reading:ci
+          format: cyclonedx
+          output: sbom.cdx.json
+
+      - name: Keep the SBOM
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          retention-days: 90
+
+      # Fails on HIGH or CRITICAL vulnerabilities that have a fix available;
+      # unfixed ones are listed but can't be acted on yet.
+      - name: Scan the image for known vulnerabilities
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: burn-after-reading:ci
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
 
   audit:
     name: Dependency audit
