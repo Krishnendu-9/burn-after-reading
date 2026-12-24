@@ -1,9 +1,13 @@
+import { clientDigest } from './crypto.js';
 import { db } from './db.js';
 
 /**
  * A rate-limit store in the SQLite file the app already has open. The default
  * in-memory store resets on every restart and gives each process its own
  * budget. Redis is the usual fix; this one needs no extra service.
+ *
+ * Keys are client addresses (or /48 blocks), so each is stored as a keyed hash
+ * (clientDigest): the counts work the same and the file holds no address.
  */
 
 db.exec(`
@@ -68,7 +72,7 @@ export class SqliteRateLimitStore {
   }
 
   #key(key) {
-    return `${this.prefix}:${key}`;
+    return `${this.prefix}:${clientDigest(key)}`;
   }
 
   increment(key) {

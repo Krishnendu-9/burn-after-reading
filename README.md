@@ -21,7 +21,7 @@ Each claim links to the code that does it and the test that proves it.
 | | What | Where | Proven by |
 | --- | --- | --- | --- |
 | 🏁 | **At most one reader, even under concurrency.** The `DELETE`, not the `SELECT`, decides who gets the secret, so no lock is held across the async scrypt. Delivery is at most once by design: a secret can be lost, never read twice. | [`burnSecret`](src/db.js) · [ADR 0002](docs/adr/0002-delete-decides-the-winner.md) · [ADR 0007](docs/adr/0007-at-most-once.md) | 8 threads racing one row: [`race.test.js`](test/race.test.js) |
-| 🙈 | **No read receipts, safe from link previews.** `GET` never touches the database, so live, burned and invented links look identical; only a `POST` burns. | [`app.js`](src/app.js) · [ADR 0001](docs/adr/0001-two-step-reveal.md) | [`burn.test.js`](test/burn.test.js) |
+| 🙈 | **No read receipts, safe from link previews.** `GET` never reads the secrets table, so live, burned and invented links look identical; only a `POST` burns. | [`app.js`](src/app.js) · [ADR 0001](docs/adr/0001-two-step-reveal.md) | [`burn.test.js`](test/burn.test.js) |
 | 🔑 | **The server never sees the key or the passphrase.** The key stays in `#fragment`; the passphrase becomes a PBKDF2 stand-in salted with the key, while the server still enforces 5 attempts. | [`e2e.js`](src/client/e2e.js) · [ADR 0003](docs/adr/0003-key-in-the-fragment.md) | Request bodies checked in Chromium, Firefox and WebKit: [`reveal.spec.js`](browser/reveal.spec.js) |
 | 🧷 | **Tamper-evident rows.** Token, expiry and flags are GCM associated data, so a moved payload, an extended expiry or a flipped flag fails to decrypt. | [`crypto.js`](src/crypto.js) · [ADR 0005](docs/adr/0005-bind-the-row-into-the-ciphertext.md) | [`crypto.test.js`](test/crypto.test.js) |
 | 📏 | **A measured bottleneck, fixed.** A burst of passphrase guesses filled libuv's 4-thread pool and stalled static files (p50 100–230 ms). Capping scrypt one below the pool brought that to 3–18 ms. The queue behind it is bounded, and a guess turned away costs no attempt. | [`concurrency.js`](src/concurrency.js) · [ADR 0006](docs/adr/0006-cap-scrypt-below-the-thread-pool.md) | `npm run bench` · [`concurrency.test.js`](test/concurrency.test.js) · [`busy.test.js`](test/busy.test.js) |
@@ -120,7 +120,7 @@ Wire format, status codes and test vectors: [`docs/protocol.md`](docs/protocol.m
 | --- | --- |
 | `POST /api/secrets` | Takes `ciphertext` (encrypted by the client) or plain `message`, plus optional `ttlHours` (1, 24 or 168) and `passphrase`. Returns `{ token, url, … }`. |
 | `POST /api/secrets/:token/reveal` | The burn, answered in JSON, for API clients and the CLI. |
-| `GET /s/:token` | The confirmation page. Never reads the database. |
+| `GET /s/:token` | The confirmation page. Never reads the secrets table. |
 | `POST /s/:token` | The burn, from the confirmation form. |
 | `GET /healthz` | `200 {"status":"ok"}` while the database answers, `503` when it doesn't. |
 | `GET /metrics` | Prometheus counters, only with the `METRICS_TOKEN` bearer token. |
@@ -174,7 +174,7 @@ alternatives rejected.
 
 | # | Decision |
 | --- | --- |
-| [0001](docs/adr/0001-two-step-reveal.md) | A `GET` never reads the database; only a `POST` burns |
+| [0001](docs/adr/0001-two-step-reveal.md) | A `GET` never reads the secrets table; only a `POST` burns |
 | [0002](docs/adr/0002-delete-decides-the-winner.md) | The `DELETE`, not a lock, decides who gets the secret |
 | [0003](docs/adr/0003-key-in-the-fragment.md) | The key lives in the URL fragment; the passphrase is sent as a stand-in |
 | [0004](docs/adr/0004-sqlite-for-everything.md) | SQLite for secrets and rate limits, no other service |

@@ -24,6 +24,16 @@ statement atomically, so exactly one caller sees the change.
 A wrong passphrase deletes nothing. It increments the attempt counter in an
 immediate transaction, so two simultaneous wrong guesses count as two.
 
+The limit counts wrong guesses, not guesses being checked. A guess reads the
+row before its scrypt runs, so guesses already running when the fifth wrong
+one is counted still finish. None of them can be delivered after that, because
+the row is gone, but one that finishes just before can. With
+`SCRYPT_CONCURRENCY` guesses checked at once (3 by default), someone who holds
+the link can therefore try at most 4 + `SCRYPT_CONCURRENCY` passphrases (7 by
+default), not 5. Reserving an attempt before scrypt would make it exactly 5,
+but it would also answer the sixth of six simultaneous correct readers "busy"
+instead of "gone". The small margin is kept, and stated here.
+
 ## Consequences
 
 - One reader, however many arrive together, with no lock held across `await`.

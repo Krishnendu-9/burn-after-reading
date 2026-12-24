@@ -114,7 +114,7 @@ as a wrong attempt.
 | `429` | `{ "error": "…" }` | Rate limited (60 per 15 minutes per address). |
 
 `GET /s/<token>` and `POST /s/<token>` are the browser's version of the same
-steps. The `GET` never reads the database, so it says nothing about whether a
+steps. The `GET` never reads the secrets table, so it says nothing about whether a
 secret exists. Other spellings of the address, and addresses with anything
 after the token, redirect to `/s/<token>`; the fragment survives a redirect.
 

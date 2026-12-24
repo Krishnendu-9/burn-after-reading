@@ -1,4 +1,4 @@
-# 0001. A `GET` never reads the database; only a `POST` burns
+# 0001. A `GET` never reads the secrets table; only a `POST` burns
 
 Accepted · 2026-08-11
 
@@ -16,7 +16,7 @@ they liked, whether the recipient had read it yet.
 ## Decision
 
 `GET /s/<token>` renders the same confirmation page for every well-formed
-token, without touching the database. The burn is a same-origin `POST` from
+token, without reading the secrets table. The burn is a same-origin `POST` from
 that page's form. The `POST` is the only request whose answer depends on
 whether the secret exists.
 

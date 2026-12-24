@@ -65,6 +65,22 @@ export function checkKeys() {
   getKeys();
 }
 
+/** @type {Buffer | null} */
+let digestKey = null;
+
+/**
+ * A keyed hash of a client address, so rate limits can count an address
+ * without storing it. Every process with the same SECRET_KEY gets the same
+ * value; someone who reads the database without the key cannot work back to
+ * the address. Counts start again after a key rotation, which is harmless.
+ *
+ * @param {string} value
+ */
+export function clientDigest(value) {
+  digestKey ??= crypto.createHmac('sha256', getKeys()[0]).update('rate-limit client keys').digest();
+  return crypto.createHmac('sha256', digestKey).update(value).digest('base64url');
+}
+
 /* ----------------------------------------------------- binding to the row */
 
 /**
@@ -104,21 +120,6 @@ function associatedData(binding) {
 
   const fields = [AAD_LABEL, token, expiresAt, Number(requiresPassphrase), Number(clientEncrypted)];
   return Buffer.from(fields.join('\n'), 'utf8');
-}
-
-/**
- * Version 1 payloads ("iv:tag:ciphertext", no prefix) were bound to the token
- * alone. They are still read so that secrets already waiting survive a
- * deploy; none are written. Safe to delete once the longest TTL (7 days) has
- * passed since every instance ran v2. A v2 payload cannot be passed off as v1
- * by stripping its prefix, because its tag covers different associated data.
- */
-/** @param {RowBinding | undefined} binding */
-function legacyAssociatedData(binding) {
-  if (typeof binding?.token !== 'string' || binding.token === '') {
-    throw new Error('A payload must be bound to a token');
-  }
-  return Buffer.from(binding.token, 'utf8');
 }
 
 /* ------------------------------------------------------- the server layer */
@@ -172,20 +173,12 @@ export function encrypt(plaintext, binding) {
  */
 export function decrypt(payload, binding) {
   const parts = String(payload).split(':');
-
-  let aad;
-  let fields;
-  if (parts.length === 4 && parts[0] === PAYLOAD_VERSION) {
-    aad = associatedData(binding);
-    fields = parts.slice(1);
-  } else if (parts.length === 3) {
-    aad = legacyAssociatedData(binding);
-    fields = parts;
-  } else {
+  if (parts.length !== 4 || parts[0] !== PAYLOAD_VERSION) {
     throw new Error('Malformed payload');
   }
 
-  const buffers = fields.map((part) => Buffer.from(part, 'hex'));
+  const aad = associatedData(binding);
+  const buffers = parts.slice(1).map((part) => Buffer.from(part, 'hex'));
   for (const key of getKeys()) {
     try {
       return open(key, buffers, aad);

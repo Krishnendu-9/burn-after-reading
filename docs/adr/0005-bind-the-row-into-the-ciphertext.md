@@ -25,16 +25,17 @@ before the row is encrypted.
 zero, so binding it would prove nothing. The limit on attempts holds against
 online guessing, not against someone who can write to the database.
 
-Version 1 payloads (bound to the token only) still decrypt, so secrets already
-waiting survive the deploy. Nothing writes v1 any more, and the fallback can be
-deleted 7 days after every instance runs v2.
+Version 1 payloads (bound to the token only) were still read at first, so that
+secrets already waiting would survive the deploy. The service was never
+deployed with v1 data, so that fallback was removed on 2026-12-25: a payload
+without the `v2:` prefix is now refused as malformed.
 
 ## Consequences
 
 - Any of those edits makes the secret fail to decrypt. It reports as
   "unreadable" (a `500`), and nothing is disclosed or silently extended.
-- A v2 payload can't be passed off as v1 by stripping its prefix, because its
-  tag covers different associated data. There's a test for exactly this.
+- A v2 payload can't be passed off as v1 by stripping its prefix: without the
+  prefix it is refused. There's a test for exactly this.
 - A changed column looks the same as a changed key: the operator sees one log
   line, and the secret's row is kept.
 

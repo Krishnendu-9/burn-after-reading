@@ -43,16 +43,35 @@ export function logEvent(level, event, fields = {}, text = undefined) {
 
 // The shape of every token: a UUID, matched in either case.
 const TOKEN_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const TOKEN_SHAPE = new RegExp(TOKEN_ANYWHERE.source, 'i');
+
+/** @param {string} segment */
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
 
 /**
  * Anything under /s/, in any case (Express routes are case-insensitive), is
  * logged as /s/:token. A token anywhere else in a path is replaced too, so a
  * mangled link (a doubled slash, an extra prefix) is never written down either.
+ * Express decodes route parameters, so /api/secrets/<token>/reveal also works
+ * with the token percent-encoded: a segment that decodes to one is replaced whole.
  */
 /** @param {string} pathname */
 function redactPath(pathname) {
   if (/^\/+s(\/|$)/i.test(pathname)) return '/s/:token';
-  return pathname.replace(TOKEN_ANYWHERE, ':token');
+  return pathname
+    .split('/')
+    .map((segment) =>
+      TOKEN_SHAPE.test(segment) || !TOKEN_SHAPE.test(decodeSegment(segment))
+        ? segment.replace(TOKEN_ANYWHERE, ':token')
+        : ':token'
+    )
+    .join('/');
 }
 
 export function requestLogger(req, res, next) {

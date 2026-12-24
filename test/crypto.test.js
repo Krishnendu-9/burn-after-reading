@@ -98,7 +98,7 @@ test('encrypting or decrypting without a complete binding is refused', () => {
   assert.throws(() => decrypt(payload), /bound to a token/);
 });
 
-/** A version 1 payload: iv:tag:ciphertext, bound to the token alone. */
+/** The unprefixed iv:tag:ciphertext format of version 1, which is no longer read. */
 function v1Payload(plaintext, aad) {
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', Buffer.from(KEY, 'hex'), iv);
@@ -107,23 +107,15 @@ function v1Payload(plaintext, aad) {
   return [iv, cipher.getAuthTag(), ciphertext].map((b) => b.toString('hex')).join(':');
 }
 
-test('version 1 payloads, bound to the token only, still read in their own row', () => {
-  // Secrets waiting when v2 is deployed must survive the deploy.
-  const legacy = v1Payload('written by v1', TOKEN);
-
-  assert.equal(decrypt(legacy, ROW), 'written by v1');
-  assert.throws(() => decrypt(legacy, { ...ROW, token: OTHER_TOKEN }), /any configured key/);
+test('version 1 payloads are refused, even valid under the key and bound to the token', () => {
+  assert.throws(() => decrypt(v1Payload('written by v1', TOKEN), ROW), /Malformed payload/);
+  assert.throws(() => decrypt(v1Payload('written before binding', null), ROW), /Malformed payload/);
 });
 
-test('a v2 payload cannot be downgraded to v1 by dropping its prefix', () => {
+test('a v2 payload with its prefix dropped is refused', () => {
   const stripped = encrypt('bound to everything', ROW).split(':').slice(1).join(':');
 
-  assert.throws(() => decrypt(stripped, ROW), /any configured key/);
-});
-
-test('payloads with no binding at all are rejected', () => {
-  // The format from before token binding: valid under the key, no associated data.
-  assert.throws(() => decrypt(v1Payload('written before binding', null), ROW), /any configured key/);
+  assert.throws(() => decrypt(stripped, ROW), /Malformed payload/);
 });
 
 test('cannot decrypt with a different key', async () => {
@@ -248,14 +240,6 @@ test('each part of the binding is checked on its own', () => {
   // The expiry must be the stored text exactly: nothing before it, nothing after.
   assert.throws(() => encrypt('x', { ...ROW, expiresAt: `x${ROW.expiresAt}` }), /expiry/);
   assert.throws(() => encrypt('x', { ...ROW, expiresAt: `${ROW.expiresAt}x` }), /expiry/);
-});
-
-test('a version 1 payload still needs a token to be read against', () => {
-  const legacy = v1Payload('written by v1', TOKEN);
-
-  assert.throws(() => decrypt(legacy, undefined), /bound to a token/);
-  assert.throws(() => decrypt(legacy, { ...ROW, token: '' }), /bound to a token/);
-  assert.throws(() => decrypt(legacy, { ...ROW, token: 42 }), /bound to a token/);
 });
 
 test('a payload with the v2 prefix but too many parts is malformed', () => {

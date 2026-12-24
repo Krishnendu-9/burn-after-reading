@@ -534,7 +534,7 @@ export function createApp({
 
   // Step 1 of the reveal in a browser. Burning on GET let link previews
   // (Slack, Teams, mail scanners) destroy secrets before the recipient
-  // clicked. It never touches the database either: a live link must look
+  // clicked. It never reads the secrets table either: a live link must look
   // exactly like a dead one, or anyone holding it could poll it to learn
   // whether it had been read.
   app.get('/s/:token', revealLimiter, (req, res) => {

@@ -183,7 +183,7 @@ test(`${WORKERS} connections counting the same client at once: no errors, no los
   // Read back through a connection of its own to the shared file.
   const Database = (await import('better-sqlite3')).default;
   const check = new Database(file, { readonly: true });
-  const { hits } = check.prepare('SELECT hits FROM rate_limits WHERE key = ?').get('cluster:203.0.113.7');
+  const { hits } = check.prepare("SELECT hits FROM rate_limits WHERE key LIKE 'cluster:%'").get();
   check.close();
 
   assert.equal(hits, WORKERS * INCREMENTS, 'no hit may be lost');

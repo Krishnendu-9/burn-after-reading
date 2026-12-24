@@ -171,6 +171,18 @@ test('flags read false/0/no/off as off and anything else as on', async () => {
   assert.equal(envFlag('BAR_FLAG', true), true, 'unset falls back to on');
 });
 
+test('the store keeps no client address, only a keyed hash of it', () => {
+  const limiter = new store.SqliteRateLimitStore('test-address');
+  limiter.init({ windowMs: 60_000 });
+  limiter.increment('203.0.113.9');
+  limiter.increment('203.0.113.9');
+
+  const rows = db.db.prepare("SELECT key, hits FROM rate_limits WHERE key LIKE 'test-address:%'").all();
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].hits, 2, 'the same address still counts as one client');
+  assert.ok(!rows[0].key.includes('203.0.113.9'), rows[0].key);
+});
+
 /* ------------------------------------------------------------- log safety */
 
 test('a secret URL is never written to the log in full', () => {
@@ -212,6 +224,17 @@ test('every spelling of a secret URL is redacted, not just the lowercase one', (
 
   assert.equal(redactPath(`/S/${token}`), '/s/:token');
   assert.equal(redactPath(`/x/${token}/y`), '/x/:token/y');
+});
+
+test('a percent-encoded token is redacted too, since Express decodes it for the route', () => {
+  const token = crypto.randomUUID();
+  const dashes = token.replaceAll('-', '%2D');
+  const every = [...token].map((c) => `%${c.charCodeAt(0).toString(16)}`).join('');
+
+  for (const encoded of [dashes, every, dashes.toLowerCase()]) {
+    assert.equal(redactPath(`/api/secrets/${encoded}/reveal`), '/api/secrets/:token/reveal');
+  }
+  assert.equal(redactPath('/api/secrets/%E0%A4%A/reveal'), '/api/secrets/%E0%A4%A/reveal', 'bad escapes are kept');
 });
 
 /* ------------------------------------------------------- secrets from files */
