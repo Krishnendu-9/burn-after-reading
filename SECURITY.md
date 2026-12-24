@@ -3,8 +3,9 @@
 ## Reporting a vulnerability
 
 Please report vulnerabilities privately, through GitHub's **Security → Report a
-vulnerability** on this repository. Don't open a public issue or pull request
-for one.
+vulnerability** on this repository
+(<https://github.com/Krishnendu-9/burn-after-reading/security/advisories/new>).
+Don't open a public issue or pull request for one.
 
 Include what you found, how to reproduce it, and what an attacker gains. A
 proof of concept against a local instance (`npm run dev`) is ideal. **Never

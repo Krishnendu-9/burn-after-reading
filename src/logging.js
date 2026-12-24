@@ -45,6 +45,22 @@ export function logEvent(level, event, fields = {}, text = undefined) {
 const TOKEN_ANYWHERE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const TOKEN_SHAPE = new RegExp(TOKEN_ANYWHERE.source, 'i');
 
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/g;
+
+/**
+ * Request data loses its control characters before it reaches a log line, so it
+ * cannot start a fake entry or send escape codes to a terminal. Node's HTTP
+ * parser already refuses them in a request line, but not when it runs with
+ * --insecure-http-parser, and the log should not depend on that. The newline
+ * replace is the form CodeQL's log-injection query recognises; the second
+ * covers the rest.
+ * @param {string} value
+ */
+function printable(value) {
+  return String(value).replace(/\n|\r/g, '').replace(CONTROL_CHARACTERS, '');
+}
+
 /** @param {string} segment */
 function decodeSegment(segment) {
   try {
@@ -64,14 +80,16 @@ function decodeSegment(segment) {
 /** @param {string} pathname */
 function redactPath(pathname) {
   if (/^\/+s(\/|$)/i.test(pathname)) return '/s/:token';
-  return pathname
-    .split('/')
-    .map((segment) =>
-      TOKEN_SHAPE.test(segment) || !TOKEN_SHAPE.test(decodeSegment(segment))
-        ? segment.replace(TOKEN_ANYWHERE, ':token')
-        : ':token'
-    )
-    .join('/');
+  return printable(
+    pathname
+      .split('/')
+      .map((segment) =>
+        TOKEN_SHAPE.test(segment) || !TOKEN_SHAPE.test(decodeSegment(segment))
+          ? segment.replace(TOKEN_ANYWHERE, ':token')
+          : ':token'
+      )
+      .join('/')
+  );
 }
 
 export function requestLogger(req, res, next) {
@@ -82,6 +100,7 @@ export function requestLogger(req, res, next) {
     // originalUrl: a mounted handler strips its prefix from req.path. The
     // query string is dropped; nothing in this app puts data there.
     const path = redactPath(req.originalUrl.split('?')[0]);
+    const method = printable(req.method);
     const status = res.statusCode;
 
     // 5xx is ours to fix, 4xx is worth noticing, everything else is routine.
@@ -90,12 +109,12 @@ export function requestLogger(req, res, next) {
     logEvent(
       level,
       'request',
-      { method: req.method, path, status, ms: Number(ms.toFixed(1)) },
-      `[req] ${req.method} ${path} ${status} ${ms.toFixed(1)}ms`
+      { method, path, status, ms: Number(ms.toFixed(1)) },
+      `[req] ${method} ${path} ${status} ${ms.toFixed(1)}ms`
     );
   });
 
   next();
 }
 
-export { redactPath };
+export { redactPath, printable };

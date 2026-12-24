@@ -25,7 +25,7 @@ import {
 import { assets } from './assets.js';
 import { createLimiter, createDailyLimiter, revealLimiter, globalLimiter } from './limits.js';
 import { securityHeaders } from './security.js';
-import { requestLogger, logEvent, redactPath } from './logging.js';
+import { requestLogger, logEvent, redactPath, printable } from './logging.js';
 import { metrics, gauge, renderMetrics } from './metrics.js';
 import { envNumber } from './env.js';
 
@@ -667,6 +667,7 @@ export function createApp({
     const status = Number(err.status ?? err.statusCode) || 500;
     // A reveal's path carries its token, which is as good as the secret.
     const logPath = redactPath(req.path);
+    const logMethod = printable(req.method);
 
     if (status < 500) {
       // Malformed or oversized bodies. body-parser attaches the raw body to the
@@ -675,8 +676,8 @@ export function createApp({
       logEvent(
         'warn',
         'client_error',
-        { method: req.method, path: logPath, status, type: err.type ?? null },
-        `[client-error] ${req.method} ${logPath} — ${err.type ?? status}`
+        { method: logMethod, path: logPath, status, type: err.type ?? null },
+        `[client-error] ${logMethod} ${logPath} — ${err.type ?? status}`
       );
 
       if (wantsJson(req)) {
@@ -696,8 +697,8 @@ export function createApp({
     logEvent(
       'error',
       'server_error',
-      { method: req.method, path: logPath, message: err.message, stack: err.stack ?? null },
-      `[error] ${req.method} ${logPath} — ${err.message}\n${err.stack ?? ''}`
+      { method: logMethod, path: logPath, message: err.message, stack: err.stack ?? null },
+      `[error] ${logMethod} ${logPath} — ${err.message}\n${err.stack ?? ''}`
     );
 
     if (wantsJson(req)) {

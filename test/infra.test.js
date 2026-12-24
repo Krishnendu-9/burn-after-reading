@@ -9,6 +9,7 @@ let dir;
 let store;
 let db;
 let redactPath;
+let printable;
 
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bar-infra-'));
@@ -17,7 +18,7 @@ before(async () => {
 
   db = await import('../src/db.js');
   store = await import('../src/rate-limit-store.js');
-  ({ redactPath } = await import('../src/logging.js'));
+  ({ redactPath, printable } = await import('../src/logging.js'));
 });
 
 after(() => {
@@ -197,6 +198,14 @@ test('a doubled slash or a bare /s is still treated as a reveal path', () => {
   assert.equal(redactPath('/s'), '/s/:token');
   assert.equal(redactPath('/static/s/app.css'), '/static/s/app.css', 'only a leading /s counts');
   assert.equal(redactPath('/settings'), '/settings', 'a word starting with s is not /s');
+});
+
+test('control characters never reach a log line', () => {
+  // Node refuses these in a request line unless run with --insecure-http-parser.
+  assert.equal(redactPath('/a\r\n[req] GET /forged 200\u001b[31m'), '/a[req] GET /forged 200[31m');
+  assert.equal(redactPath('/x\u0000\u007f\ty'), '/xy');
+  assert.equal(redactPath('/a%0Ab'), '/a%0Ab', 'an encoded newline is already harmless text');
+  assert.equal(printable('GET'), 'GET');
 });
 
 test('ordinary paths are logged as they are', () => {
