@@ -1,8 +1,8 @@
 # 🔥 Burn After Reading
 
-[![CI](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/ci.yml/badge.svg)](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/codeql.yml/badge.svg)](https://github.com/Krishnendu-9/burn-after-reading/actions/workflows/codeql.yml)
-[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Krishnendu-9/burn-after-reading/badge)](https://scorecard.dev/viewer/?uri=github.com/Krishnendu-9/burn-after-reading)
+[![CI](https://github.com/bykrishnendu/burn-after-reading/actions/workflows/ci.yml/badge.svg)](https://github.com/bykrishnendu/burn-after-reading/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/bykrishnendu/burn-after-reading/actions/workflows/codeql.yml/badge.svg)](https://github.com/bykrishnendu/burn-after-reading/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bykrishnendu/burn-after-reading/badge)](https://scorecard.dev/viewer/?uri=github.com/bykrishnendu/burn-after-reading)
 
 Share a password, API key, or note through a link that can be read **only once**.
 It's encrypted in your browser (or the CLI) before it's sent, the key travels

@@ -16,7 +16,7 @@ VPS. Caddy obtains and renews the certificate itself.
 2. Install Docker, then:
 
    ```bash
-   git clone https://github.com/Krishnendu-9/burn-after-reading.git && cd burn-after-reading
+   git clone https://github.com/bykrishnendu/burn-after-reading.git && cd burn-after-reading
    cp .env.example .env
    docker run --rm -v "$PWD:/app" -w /app node:22-slim node scripts/keygen.js   # prints SECRET_KEY=…
    ```
@@ -60,7 +60,7 @@ starting:
 ```bash
 DEMO_MODE=1          # a banner on every page; every secret expires within the hour
 MAX_SECRETS=1000     # a smaller ceiling: a demo never needs ten thousand rows
-REPO_URL=https://github.com/Krishnendu-9/burn-after-reading   # the banner's "run your own" link
+REPO_URL=https://github.com/bykrishnendu/burn-after-reading   # the banner's "run your own" link
 ```
 
 Demo mode changes nothing about the encryption or the burn. It only makes
